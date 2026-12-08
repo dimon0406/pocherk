@@ -1,0 +1,8 @@
+.venv/
+build/
+dist/
+__pycache__/
+*.spec
+out/
+glyphs.json
+debug_*.jpg

@@ -1,0 +1,57 @@
+name: Build Pocherk.exe
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Set version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          $repo = "${{ github.repository }}"
+          "VERSION = `"$v`"`nREPO = `"$repo`"`n" | Set-Content -Encoding utf8 version.py
+
+      - name: Set repo (manual run)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        shell: pwsh
+        run: |
+          (Get-Content version.py) -replace 'OWNER/pocherk', '${{ github.repository }}' | Set-Content -Encoding utf8 version.py
+
+      - name: Build exe
+        run: >
+          pyinstaller --noconfirm --clean --onefile --windowed --name Pocherk --icon pocherk.ico
+          --add-data "pocherk.ico;." --add-data "blank_cursive.pdf;." --add-data "blank_print.pdf;."
+          --collect-data pyphen --hidden-import PIL._tkinter_finder app.py
+
+      - name: Smoke test (imports)
+        run: python -c "import app, extract, write, updater; print('ok')"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pocherk
+          path: dist/Pocherk.exe
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Pocherk.exe
+          generate_release_notes: true

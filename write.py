@@ -1,0 +1,536 @@
+"""Пишет текст вашим почерком: SVG для Bambu Suite + PNG-превью.
+
+    python write.py текст.txt                       # тетрадь в клетку, правая страница
+    python write.py текст.txt --ruling lineyka      # в линейку
+    python write.py текст.txt --connect 0.3         # реже соединять буквы
+    python write.py текст.txt --seed 7              # другой «заход» того же текста
+
+Результат: out/page_01.svg, out/page_01_preview.png, ...
+"""
+import argparse
+import json
+import math
+import os
+import random
+import re
+import sys
+from collections import defaultdict, deque
+
+import numpy as np
+
+import layout as L
+
+try:
+    import pyphen
+    HYPH = pyphen.Pyphen(lang="ru_RU")
+except Exception:  # без переносов тоже работает
+    HYPH = None
+
+FALLBACK = {"—": "-", "–": "-", "−": "-", "„": "«", "“": "»", "”": "»", "'": ",",
+            "ё": "е", "Ё": "Е", "I": "1", "V": "У"}
+# латиница -> похожие кириллические
+FALLBACK.update(zip("ABCEHKMOPTXaceopxy", "АВСЕНКМОРТХасеорху"))
+LETTERS = set("абвгдеёжзийклмнопрстуфхцчшщъыьэюяАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ")
+
+
+# ------------------------------------------------------------------ шум
+
+class Noise:
+    """Плавный одномерный шум в диапазоне примерно [-1, 1]."""
+
+    def __init__(self, rng):
+        self.v = [rng.uniform(-1, 1) for _ in range(4096)]
+
+    def __call__(self, t):
+        t = t % 4000
+        i = int(math.floor(t))
+        f = t - i
+        f = f * f * (3 - 2 * f)
+        return self.v[i] * (1 - f) + self.v[i + 1] * f
+
+
+# ------------------------------------------------------------------ геометрия
+
+def resample(p, step):
+    if len(p) < 2:
+        return p
+    seg = np.hypot(*np.diff(p, axis=0).T)
+    L = seg.sum()
+    if L < step:
+        return p
+    t = np.concatenate([[0], np.cumsum(seg)])
+    n = max(2, int(L / step) + 1)
+    u = np.linspace(0, L, n)
+    return np.column_stack([np.interp(u, t, p[:, 0]), np.interp(u, t, p[:, 1])])
+
+
+def direction(p, at_end, look=0.6):
+    """Направление движения пера в начале (наружу назад) или в конце штриха."""
+    seq = p[::-1] if at_end else p
+    acc = 0.0
+    j = 1
+    while j < len(seq) - 1 and acc < look:
+        acc += np.hypot(*(seq[j] - seq[j - 1]))
+        j += 1
+    j = min(j, len(seq) - 1)
+    d = seq[0] - seq[j] if at_end else seq[j] - seq[0]
+    n = np.linalg.norm(d)
+    return d / n if n > 1e-9 else np.array([1.0, 0.0])
+
+
+def tame(d):
+    if d[0] < 0.35:
+        d = np.array([0.6, d[1] * 0.6])
+        d /= np.linalg.norm(d)
+    return d
+
+
+def bezier(p0, p1, p2, p3, n=14):
+    t = np.linspace(0, 1, n)[:, None]
+    return ((1 - t) ** 3) * p0 + 3 * ((1 - t) ** 2) * t * p1 + 3 * (1 - t) * t * t * p2 + t ** 3 * p3
+
+
+# ------------------------------------------------------------------ почерк
+
+class Hand:
+    """style: "cursive" — прописью, "print" — печатными, "mixed" — вперемешку (mix — доля печатных)."""
+
+    def __init__(self, data, xh_target, rng, mess=1.0, style="cursive", mix=0.5):
+        data = L.normalize(data)
+        self.sets = data["styles"]
+        self.scale = xh_target / data["meta"]["xheight"]
+        self.xh = xh_target
+        self.rng = rng
+        self.mess = mess
+        self.style = style
+        self.mix = mix
+        self.bias = {}
+        self.recent = defaultdict(lambda: deque(maxlen=2))
+        self.missing = set()
+
+    def order(self, ch):
+        if self.style == "print":
+            return ["print", "cursive"]
+        if self.style == "mixed":
+            # у каждой буквы своя «привычка»: какие-то пишутся чаще печатными, какие-то прописью
+            key = ch.lower()
+            if key not in self.bias:
+                self.bias[key] = min(1.0, max(0.0, self.rng.gauss(self.mix, 0.3)))
+            if self.rng.random() < self.bias[key]:
+                return ["print", "cursive"]
+        return ["cursive", "print"]
+
+    def lookup(self, ch):
+        for st in self.order(ch):
+            g = self.sets.get(st)
+            if not g:
+                continue
+            if ch in g:
+                return st, ch, 1.0
+            f = FALLBACK.get(ch)
+            if f and len(f) == 1 and f in g:
+                return st, f, 1.0
+        for st in self.order(ch):
+            g = self.sets.get(st) or {}
+            if ch.lower() in g and ch != ch.lower():
+                return st, ch.lower(), 1.35
+        self.missing.add(ch)
+        return None, None, 1.0
+
+    def pick(self, st, ch):
+        vs = self.sets[st][ch]
+        idx = list(range(len(vs)))
+        k = (st, ch)
+        free = [i for i in idx if i not in self.recent[k]] or idx
+        i = self.rng.choice(free)
+        self.recent[k].append(i)
+        return vs[i]
+
+    def instance(self, ch, slant_deg, fatigue):
+        """Один экземпляр буквы: штрихи в локальных мм (x от 0, y вверх от базовой линии)."""
+        st_name, key, extra = self.lookup(ch)
+        if key is None:
+            return None
+        g = self.pick(st_name, key)
+        r, m = self.rng, self.mess
+        s = self.scale * extra * (1 + r.gauss(0, 0.035 * m) + 0.05 * fatigue)
+        sx = s * (1 + r.gauss(0, 0.03 * m))
+        sh = math.tan(math.radians(slant_deg))
+        rot = math.radians(r.gauss(0, 1.0 * m))
+        cr, sr = math.cos(rot), math.sin(rot)
+        A = (0.07 + 0.05 * fatigue) * m * s
+        k1, k2, k3, k4 = (r.uniform(0.9, 1.8) for _ in range(4))
+        ph1, ph2 = r.uniform(0, 6.3), r.uniform(0, 6.3)
+        out = []
+        for st in g["strokes"]:
+            p = np.array(st, float)
+            dot = len(p) == 1
+            if not dot:
+                p = resample(p, 0.25)
+            x, y = p[:, 0] * sx, p[:, 1] * s
+            x = x + A * np.sin(k1 * x + k2 * y + ph1)
+            y = y + A * np.sin(k3 * x + k4 * y + ph2)
+            x = x + y * sh
+            x, y = x * cr - y * sr, x * sr + y * cr
+            p = np.column_stack([x, y])
+            if not dot and len(p) > 3:
+                # тремор пера
+                seg = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(p, axis=0).T))])
+                ph = r.uniform(0, 100)
+                w = 0.035 * m * np.array([math.sin(1.9 * t + ph) + 0.5 * math.sin(4.3 * t + 2 * ph) for t in seg])
+                d = np.gradient(p, axis=0)
+                n = np.linalg.norm(d, axis=1, keepdims=True)
+                n[n == 0] = 1
+                nrm = np.column_stack([-d[:, 1], d[:, 0]]) / n
+                p = p + nrm * w[:, None]
+            out.append(p)
+        allp = np.vstack(out)
+        out = [p - [allp[:, 0].min(), 0] for p in out]
+        inst = self._order(out, ch)
+        inst["style"] = st_name
+        return inst
+
+    def _order(self, strokes, ch):
+        """Первый штрих начинается в самой левой точке (вход), последний кончается в самой правой (выход)."""
+        lines = [i for i, p in enumerate(strokes) if len(p) > 1]
+        inst = {"strokes": strokes, "ch": ch, "entry": None, "exit": None}
+        if not lines:
+            return inst
+        ends = []
+        for i in lines:
+            ends.append((strokes[i][0], i, 0))
+            ends.append((strokes[i][-1], i, 1))
+        en = min(ends, key=lambda e: e[0][0])
+        ex = max(ends, key=lambda e: e[0][0])
+        si, ei = en[1], ex[1]
+        if si == ei and en[2] == ex[2]:
+            return inst
+        S = list(strokes)
+        if en[2] == 1:
+            S[si] = S[si][::-1]
+        if ex[2] == 0 and ei != si:
+            S[ei] = S[ei][::-1]
+        if si == ei and en[2] == 1:
+            pass  # уже развёрнут: начало слева, конец справа
+        order = [si] + [i for i in range(len(S)) if i not in (si, ei)] + ([ei] if ei != si else [])
+        S = [S[i] for i in order]
+        inst["strokes"] = S
+        inst["entry"] = S[0][0].copy()
+        inst["exit"] = S[-1][-1].copy() if len(S[-1]) > 1 else None
+        inst["entry_ok"] = True
+        return inst
+
+
+def band_extent(strokes, xh):
+    pts = np.vstack(strokes)
+    b = pts[(pts[:, 1] > -0.2 * xh) & (pts[:, 1] < 1.15 * xh)]
+    if len(b) == 0:
+        b = pts
+    return b[:, 0].min(), b[:, 0].max()
+
+
+class Writer:
+    def __init__(self, hand, rng, connect=0.6):
+        self.h = hand
+        self.rng = rng
+        self.connect = connect
+        self.n_slant = Noise(rng)
+        self.n_conn = Noise(rng)
+        self.page_slant = rng.gauss(0, 1.2)
+
+    def word(self, text, x_world, fatigue):
+        """Рисует слово. Возвращает (штрихи в локальных координатах, ширина)."""
+        h, r, xh = self.h, self.rng, self.h.xh
+        cursive = min(1.0, max(0.0, self.connect + 0.35 * self.n_conn(x_world / 60 + fatigue * 7)))
+        strokes = []
+        prev = None
+        right = 0.0
+        x = 0.0
+        for ch in text:
+            slant = (self.page_slant + 2.2 * h.mess * self.n_slant((x_world + x) / 45)
+                     + r.gauss(0, 0.9 * h.mess) + 1.5 * fatigue)
+            inst = h.instance(ch, slant, fatigue)
+            if inst is None:
+                continue
+            st = inst["strokes"]
+            lo, hi = band_extent(st, xh)
+            can = (prev is not None and ch in LETTERS and prev["ch"] in LETTERS
+                   and inst["style"] == "cursive" and prev["style"] == "cursive"
+                   and prev.get("exit") is not None and inst.get("entry") is not None
+                   and r.random() < cursive)
+            if can:
+                ex, en = prev["exit_w"], inst["entry"]
+                w_prev = prev["w"]
+                ok = (-0.35 * xh < ex[1] < 1.3 * xh and -0.35 * xh < en[1] < 1.3 * xh
+                      and en[0] < 0.45 * max(hi, 0.5) and ex[0] > prev["x0"] + 0.55 * w_prev)
+                can = ok
+            if prev is None:
+                off = 0.0
+            elif can:
+                cl = xh * r.uniform(0.15, 0.4)
+                off = max(prev["exit_w"][0] + cl - inst["entry"][0], prev["band_hi"] + 0.1 * xh - lo)
+            else:
+                base = 0.18 if inst["style"] == "cursive" and prev["style"] == "cursive" else 0.26
+                gap = max(0.05, xh * (base + r.gauss(0, 0.07 * h.mess)))
+                if ch in ".,:;!?»)":
+                    gap *= 0.5
+                off = prev["band_hi"] + gap - lo
+            st = [p + [off, 0] for p in st]
+            if can:
+                a = strokes.pop()
+                b = st[0]
+                d0 = tame(direction(a, True))
+                d1 = tame(direction(b, False))
+                p0, p3 = a[-1], b[0]
+                Ld = np.linalg.norm(p3 - p0)
+                conn = bezier(p0, p0 + d0 * Ld * 0.45, p3 - d1 * Ld * 0.45, p3)
+                merged = np.vstack([a, conn[1:-1], b])
+                st = [merged] + st[1:]
+            strokes.extend(st)
+            pts = np.vstack(st)
+            ext = None
+            if inst.get("exit") is not None:
+                ext = st[-1][-1]
+            prev = {"ch": ch, "style": inst["style"], "exit": inst.get("exit"), "exit_w": ext, "band_hi": hi + off,
+                    "x0": off, "w": pts[:, 0].max() - off}
+            right = max(right, pts[:, 0].max())
+        return strokes, right, (prev["band_hi"] if prev else 0.0)
+
+
+# ------------------------------------------------------------------ раскладка
+
+def tokens(text):
+    paras = re.split(r"\n\s*\n|\n", text.strip())
+    return [p.split() for p in paras if p.strip()]
+
+
+def hyphen_splits(word):
+    if HYPH is None or len(word) < 5:
+        return []
+    m = re.match(r"^([«(\"]*)(.*?)([.,:;!?»)\"]*)$", word)
+    pre, core, post = m.groups()
+    if len(core) < 5:
+        return []
+    pos = [p for p in HYPH.positions(core) if 2 <= p <= len(core) - 2]
+    return [(pre + core[:p], core[p:] + post) for p in reversed(pos)]
+
+
+def layout(paras, writer, cfg):
+    rng = writer.rng
+    xh = writer.h.xh
+    pages = []
+    lines_per_page = int((cfg.page_h - cfg.first_baseline - cfg.bottom) // cfg.pitch) + 1
+    page_no = 0
+
+    def bounds(pn):
+        right_page = cfg.side == "right" or (cfg.side == "alternate" and pn % 2 == 0)
+        if right_page:
+            return cfg.inner, cfg.page_w - cfg.outer
+        return cfg.outer, cfg.page_w - cfg.inner
+
+    cur = []
+    line = 0
+    left, right = bounds(page_no)
+    total_lines = lines_per_page
+    noise_base = Noise(rng)
+    lstate = {}
+
+    def new_line(indent=0.0):
+        nonlocal line, cur, page_no, left, right
+        if lstate:
+            line += 1
+        if line >= lines_per_page:
+            pages.append(cur)
+            cur = []
+            line = 0
+            page_no += 1
+            left, right = bounds(page_no)
+        lstate.update(
+            y=cfg.first_baseline + line * cfg.pitch,
+            x=left + abs(rng.gauss(0, 0.5)) + indent,
+            slope=rng.gauss(0, 0.004) * writer.h.mess,
+            x0=left,
+            limit=right - rng.uniform(0, 2.5),
+            phase=rng.uniform(0, 1000),
+        )
+
+    def place(strokes, x):
+        f = (line + 0.5) / total_lines
+        out = []
+        for p in strokes:
+            X = p[:, 0] + x
+            Y = (lstate["y"] + lstate["slope"] * (X - lstate["x0"])
+                 + 0.28 * xh * writer.h.mess * np.array([noise_base(lstate["phase"] + t / 14) for t in X]) * 0.35
+                 - p[:, 1])
+            out.append(np.column_stack([X, Y]))
+        cur.extend(out)
+
+    for pi, words in enumerate(paras):
+        new_line(indent=cfg.indent + rng.uniform(-1, 1) if cfg.indent > 0 else 0.0)
+        queue = list(words)
+        first = True
+        while queue:
+            w = queue.pop(0)
+            fat = (line / max(1, total_lines - 1)) * cfg.fatigue
+            gap = 0.0 if first else xh * max(0.6, min(1.9, 1.2 + rng.gauss(0, 0.25 * writer.h.mess)))
+            st, wd, wb = writer.word(w, lstate["x"] + gap, fat)
+            if lstate["x"] + gap + wd <= lstate["limit"]:
+                place(st, lstate["x"] + gap)
+                lstate["x"] += gap + wb
+                first = False
+                continue
+            # перенос
+            done = False
+            for a, b in hyphen_splits(w):
+                st2, wd2, _ = writer.word(a + "-", lstate["x"] + gap, fat)
+                if lstate["x"] + gap + wd2 <= lstate["limit"] + 1.0:
+                    place(st2, lstate["x"] + gap)
+                    queue.insert(0, b)
+                    done = True
+                    break
+            if not done and first:
+                place(st, lstate["x"] + gap)  # слово длиннее строки — пишем как есть
+                lstate["x"] += gap + wb
+                first = False
+                continue
+            new_line()
+            first = True
+            if not done:
+                queue.insert(0, w)
+    pages.append(cur)
+    return pages
+
+
+# ------------------------------------------------------------------ вывод
+
+def dot_path(c, r=0.22):
+    a = np.linspace(0, 2 * math.pi, 9)
+    return np.column_stack([c[0] + r * np.cos(a), c[1] + r * np.sin(a)])
+
+
+def write_svg(strokes, cfg, path):
+    parts = []
+    for p in strokes:
+        if len(p) == 1:
+            p = dot_path(p[0])
+        d = "M" + " L".join(f"{x:.2f} {y:.2f}" for x, y in p)
+        parts.append(f'<path d="{d}"/>')
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{cfg.page_w}mm" height="{cfg.page_h}mm" '
+           f'viewBox="0 0 {cfg.page_w} {cfg.page_h}">\n'
+           f'<g fill="none" stroke="#1a237e" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round">\n'
+           + "\n".join(parts) + "\n</g>\n</svg>\n")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(svg)
+
+
+def preview_image(strokes, cfg, pn, S=16, half=True):
+    from PIL import Image, ImageDraw
+    W, H = int(cfg.page_w * S), int(cfg.page_h * S)
+    im = Image.new("RGB", (W, H), (252, 252, 248))
+    d = ImageDraw.Draw(im)
+    if cfg.ruling == "kletka":
+        for k in range(0, int(cfg.page_w / 5) + 1):
+            d.line([(k * 5 * S, 0), (k * 5 * S, H)], fill=(170, 200, 225), width=2)
+        for k in range(0, int(cfg.page_h / 5) + 1):
+            yy = (cfg.first_baseline % 5 + k * 5) * S
+            d.line([(0, yy), (W, yy)], fill=(170, 200, 225), width=2)
+    else:
+        for k in range(0, int(cfg.page_h / cfg.pitch) + 2):
+            yy = (cfg.first_baseline % cfg.pitch + k * cfg.pitch) * S
+            d.line([(0, yy), (W, yy)], fill=(170, 200, 225), width=2)
+    right_page = cfg.side == "right" or (cfg.side == "alternate" and pn % 2 == 0)
+    mx = (cfg.page_w - cfg.outer + 2) if right_page else (cfg.outer - 2)
+    d.line([(mx * S, 0), (mx * S, H)], fill=(230, 120, 120), width=3)
+    ink = (26, 35, 126)
+    lw = max(2, int(0.45 * S))
+    for p in strokes:
+        if len(p) == 1:
+            x, y = p[0] * S
+            d.ellipse((x - lw / 2, y - lw / 2, x + lw / 2, y + lw / 2), fill=ink)
+            continue
+        pts = [tuple(q) for q in (p * S)]
+        d.line(pts, fill=ink, width=lw, joint="curve")
+        for q in (pts[0], pts[-1]):
+            d.ellipse((q[0] - lw / 2, q[1] - lw / 2, q[0] + lw / 2, q[1] + lw / 2), fill=ink)
+    if half:
+        im = im.resize((W // 2, H // 2), Image.LANCZOS)
+    return im
+
+
+def write_preview(strokes, cfg, path, pn):
+    preview_image(strokes, cfg, pn).save(path)
+
+
+DEFAULTS = dict(ruling="kletka", page="170x205", pitch=None, xh=None, side="right", outer=22.0,
+                inner=6.0, first=None, bottom=7.0, indent=8.0, connect=0.6, mess=1.0, fatigue=1.0, seed=None,
+                style="cursive", mix=0.5)
+
+
+def make_cfg(**kw):
+    o = dict(DEFAULTS)
+    o.update({k: v for k, v in kw.items() if v is not None or k in ("pitch", "xh", "first", "seed")})
+    cfg = argparse.Namespace(**o)
+    cfg.page_w, cfg.page_h = (float(v) for v in str(cfg.page).lower().split("x"))
+    if cfg.pitch is None:
+        cfg.pitch = 10.0 if cfg.ruling == "kletka" else 8.0
+    if cfg.first is None:
+        cfg.first_baseline = 15.0 if cfg.ruling == "kletka" else 16.0
+    else:
+        cfg.first_baseline = cfg.first
+    return cfg
+
+
+def generate(text, data, cfg):
+    """Возвращает (страницы, seed, отсутствующие символы)."""
+    seed = cfg.seed if cfg.seed is not None else random.randrange(10 ** 6)
+    rng = random.Random(seed)
+    xh = cfg.xh or data["meta"]["xheight"]
+    hand = Hand(data, xh, rng, cfg.mess, cfg.style, cfg.mix)
+    writer = Writer(hand, rng, cfg.connect)
+    text = text.replace("…", "...").replace("\u00a0", " ")
+    pages = layout(tokens(text), writer, cfg) if text.strip() else [[]]
+    return pages, seed, sorted(hand.missing)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Текст -> SVG вашим почерком")
+    ap.add_argument("text", help="файл с текстом (UTF-8) или '-' для stdin")
+    ap.add_argument("-g", "--glyphs", default="glyphs.json")
+    ap.add_argument("-o", "--out", default="out")
+    ap.add_argument("--ruling", choices=["kletka", "lineyka"], default="kletka")
+    ap.add_argument("--page", default="170x205", help="размер листа тетради, мм")
+    ap.add_argument("--pitch", type=float, help="расстояние между строками, мм (клетка: 10, линейка: 8)")
+    ap.add_argument("--xh", type=float, help="высота строчных букв, мм (по умолчанию — как на бланке)")
+    ap.add_argument("--side", choices=["right", "left", "alternate"], default="right",
+                    help="где поля: right — справа (правая страница), alternate — чередовать")
+    ap.add_argument("--outer", type=float, default=22.0, help="ширина полей, мм")
+    ap.add_argument("--inner", type=float, default=6.0, help="отступ у корешка, мм")
+    ap.add_argument("--first", type=float, default=None, help="первая базовая линия от верха, мм")
+    ap.add_argument("--bottom", type=float, default=7.0)
+    ap.add_argument("--indent", type=float, default=8.0, help="красная строка, мм (0 — без)")
+    ap.add_argument("--style", choices=["cursive", "print", "mixed"], default="cursive",
+                    help="cursive — прописью, print — печатными, mixed — вперемешку")
+    ap.add_argument("--mix", type=float, default=0.5, help="для mixed: доля печатных букв (0..1)")
+    ap.add_argument("--connect", type=float, default=0.6, help="курсив: 0 — раздельно, 1 — всегда слитно")
+    ap.add_argument("--mess", type=float, default=1.0, help="сила разброса (1 — норм, 1.5 — небрежно)")
+    ap.add_argument("--fatigue", type=float, default=1.0, help="«усталость» к концу страницы")
+    ap.add_argument("--seed", type=int, default=None)
+    a = vars(ap.parse_args())
+    text_path, glyphs_path, out = a.pop("text"), a.pop("glyphs"), a.pop("out")
+    cfg = make_cfg(**a)
+    text = sys.stdin.read() if text_path == "-" else open(text_path, encoding="utf-8").read()
+    with open(glyphs_path, encoding="utf-8") as f:
+        data = json.load(f)
+    pages, seed, missing = generate(text, data, cfg)
+    os.makedirs(out, exist_ok=True)
+    for i, st in enumerate(pages):
+        base = os.path.join(out, f"page_{i + 1:02d}")
+        write_svg(st, cfg, base + ".svg")
+        write_preview(st, cfg, base + "_preview.png", i)
+    print(f"Готово: {len(pages)} стр. в папке {out} (seed={seed})")
+    if missing:
+        print("Нет в почерке, пропущены:", " ".join(missing))
+
+
+if __name__ == "__main__":
+    main()
