@@ -588,7 +588,7 @@ class App(tk.Tk):
             w.grid(row=r, column=c, columnspan=span, sticky="ew", pady=3)
 
         def combo(key, default, values):
-            return ttk.Combobox(opts, textvariable=var(key, default), values=values, state="readonly", width=10)
+            return ttk.Combobox(opts, textvariable=var(key, default), values=values, state="readonly", width=11)
 
         def spin(key, default, lo, hi, step):
             return ttk.Spinbox(opts, textvariable=var(key, default), from_=lo, to=hi, increment=step, width=6)
@@ -607,7 +607,7 @@ class App(tk.Tk):
         put(2, 3, ttk.Entry(opts, textvariable=var("page", "170x205"), width=8))
         lab(3, 0, "Поворот SVG")
         put(3, 1, combo("rotate", "0°", ["0°", "90°", "180°", "270°"]))
-        ttk.Label(opts, text="если тетрадь лежит боком", style="Muted.TLabel").grid(row=3, column=2, columnspan=2,
+        ttk.Label(opts, text="если тетрадь боком", style="Muted.TLabel").grid(row=3, column=2, columnspan=2,
                                                                                    sticky="w", padx=(12, 0))
 
         ttk.Label(opts, text="Размеры, мм", style="Strong.TLabel").grid(row=4, column=0, columnspan=4,
