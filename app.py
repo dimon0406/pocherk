@@ -638,7 +638,7 @@ class App(tk.Tk):
             ttk.Label(fr, text=rt, style="Muted.TLabel").pack(side="left")
             put(r, 1, fr, span=3)
 
-        scale(9, "connect", 0.6, 0.0, 1.0, "Слитность", "раздельно", "слитно")
+        scale(9, "connect", 0.9, 0.0, 1.0, "Слитность", "раздельно", "слитно")
         scale(10, "mix", 0.5, 0.0, 1.0, "Печатных*", "меньше", "больше")
         scale(11, "mess", 1.0, 0.4, 2.0, "Небрежность", "аккуратно", "небрежно")
         ttk.Label(opts, text="* для стиля «Вперемешку»", style="Muted.TLabel").grid(row=12, column=0,
