@@ -95,5 +95,10 @@ if errorlevel 1 (
 start "" "{cur}"
 del "%~f0"
 """)
+    # Новая копия не должна наследовать служебные переменные текущего onefile-процесса,
+    # иначе она ищет свои файлы в уже удалённой временной папке _MEI…
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("_PYI") or k.startswith("_MEI") or k in ("TCL_LIBRARY", "TK_LIBRARY"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
-    subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True)
+    subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True, env=env)
