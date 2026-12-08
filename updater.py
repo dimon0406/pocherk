@@ -1,15 +1,42 @@
-"""Проверка и установка обновлений из GitHub Releases."""
+"""Проверка и установка обновлений из GitHub Releases.
+
+Схема без bat-файлов:
+  1) старая копия качает Pocherk.new.exe рядом с собой и проверяет его;
+  2) запускает его с аргументом --finish-update <путь к старому exe> <pid,pid> и закрывается;
+  3) новая копия ждёт, пока старые процессы завершатся, копирует себя на место старого exe
+     и запускает его; при следующем старте Pocherk.new.exe удаляется.
+Каждый шаг пишется в %APPDATA%\\Pocherk\\update.log.
+"""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.request
 
 from version import REPO, VERSION
 
 ASSET = "Pocherk.exe"
+NEW_NAME = "Pocherk.new.exe"
 UA = {"User-Agent": "Pocherk-updater"}
+
+
+def _log_path():
+    root = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
+    d = os.path.join(root, "Pocherk")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "update.log")
+
+
+def log(msg):
+    try:
+        with open(_log_path(), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + f"[{VERSION} pid {os.getpid()}] " + msg + "\n")
+    except Exception:
+        pass
 
 
 def _ver(s):
@@ -67,53 +94,87 @@ def download(url, dest, progress=None, expected=None):
     if os.path.exists(dest):
         os.remove(dest)
     os.replace(part, dest)
+    log(f"скачано {dest} ({size} байт)")
     return dest
 
 
-def install_and_restart(new_exe):
-    """После полного выхода программы: старый exe -> .old, новый на его место, запуск через Проводник.
-
-    - ждём, пока завершатся оба процесса onefile-сборки (загрузчик и Python), иначе Windows даёт
-      переименовать ещё работающий exe и новая копия стартует слишком рано;
-    - запускаем через explorer.exe: новая копия получает окружение Проводника, а не наше,
-      и не пытается искать файлы в удалённой временной папке _MEI…;
-    - если замена не удалась — возвращаем старый exe.
-    """
-    cur = sys.executable
-    old = cur + ".old"
-    pids = {os.getpid(), os.getppid()}
-    wait_pids = "\n".join(
-        f""":w{p}
-tasklist /FI "PID eq {p}" /NH 2>nul | find " {p} " >nul
-if errorlevel 1 goto d{p}
-timeout /t 1 /nobreak >nul
-set /a n+=1
-if %n% lss 60 goto w{p}
-:d{p}""" for p in pids)
-    bat = os.path.join(tempfile.gettempdir(), "pocherk_update.bat")
-    with open(bat, "w", encoding="cp866", errors="replace") as f:
-        f.write(f"""@echo off
-set n=0
-{wait_pids}
-timeout /t 1 /nobreak >nul
-set n=0
-:mv
-del "{old}" >nul 2>nul
-move /y "{cur}" "{old}" >nul 2>nul
-if not errorlevel 1 goto moved
-timeout /t 1 /nobreak >nul
-set /a n+=1
-if %n% lss 30 goto mv
-goto run
-:moved
-move /y "{new_exe}" "{cur}" >nul 2>nul
-if errorlevel 1 move /y "{old}" "{cur}" >nul 2>nul
-:run
-explorer.exe "{cur}"
-del "%~f0"
-""")
+def clean_env():
+    """Окружение для запуска другой onefile-копии: без служебных переменных текущей."""
     env = {k: v for k, v in os.environ.items()
-           if not (k.startswith("_PYI") or k.startswith("_MEI") or k in ("TCL_LIBRARY", "TK_LIBRARY"))}
+           if not (k.upper().startswith("_PYI") or k.upper().startswith("_MEI")
+                   or k.upper() in ("TCL_LIBRARY", "TK_LIBRARY"))}
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-    flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
-    subprocess.Popen(["cmd", "/c", bat], creationflags=flags, close_fds=True, env=env)
+    return env
+
+
+def _spawn(args, cwd):
+    DETACHED_PROCESS, NEW_GROUP, NO_WINDOW = 0x00000008, 0x00000200, 0x08000000
+    return subprocess.Popen(args, cwd=cwd, env=clean_env(), close_fds=True,
+                            creationflags=DETACHED_PROCESS | NEW_GROUP | NO_WINDOW)
+
+
+def install_and_restart(new_exe):
+    """Шаг 2: запустить скачанную копию, она закончит обновление после нашего выхода."""
+    pids = f"{os.getpid()},{os.getppid()}"
+    log(f"запускаю {new_exe} --finish-update {sys.executable} {pids}")
+    _spawn([new_exe, "--finish-update", sys.executable, pids], os.path.dirname(sys.executable))
+
+
+def _wait_pid(pid, timeout_s):
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+        if not h:
+            return
+        k.WaitForSingleObject(h, int(timeout_s * 1000))
+        k.CloseHandle(h)
+    except Exception as e:
+        log(f"ожидание pid {pid}: {e}")
+
+
+def finish_update(target, pids):
+    """Шаг 3 (выполняется новой копией): дождаться выхода старой, встать на её место, запустить."""
+    log(f"finish-update: {sys.executable} -> {target}, жду {pids}")
+    for p in str(pids).split(","):
+        if p.strip().isdigit():
+            _wait_pid(p.strip(), 30)
+    time.sleep(0.5)
+    ok = False
+    for i in range(60):
+        try:
+            shutil.copyfile(sys.executable, target)
+            ok = True
+            break
+        except OSError as e:
+            if i in (0, 10, 30, 59):
+                log(f"копирование, попытка {i + 1}: {e}")
+            time.sleep(0.5)
+    log("копирование: " + ("ок" if ok else "НЕ УДАЛОСЬ"))
+    run = target if ok else sys.executable
+    try:
+        _spawn([run], os.path.dirname(target))
+        log(f"запущен {run}")
+    except Exception as e:
+        log(f"не удалось запустить {run}: {e}")
+
+
+def cleanup_later():
+    """После перезапуска удаляем Pocherk.new.exe и остатки прошлых схем обновления."""
+    if not frozen() or os.path.basename(sys.executable).lower() == NEW_NAME.lower():
+        return
+    d = os.path.dirname(sys.executable)
+
+    def work():
+        for name in (NEW_NAME, NEW_NAME + ".part", os.path.basename(sys.executable) + ".old"):
+            p = os.path.join(d, name)
+            for _ in range(40):
+                if not os.path.exists(p):
+                    break
+                try:
+                    os.remove(p)
+                    log(f"удалён {p}")
+                    break
+                except OSError:
+                    time.sleep(0.5)
+    threading.Thread(target=work, daemon=True).start()

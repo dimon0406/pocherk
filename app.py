@@ -819,7 +819,7 @@ class App(tk.Tk):
             webbrowser.open(info["page"])
             return
         self.upd_btn.state(["disabled"])
-        dest = os.path.join(os.path.dirname(sys.executable), "Pocherk.new.exe")
+        dest = os.path.join(os.path.dirname(sys.executable), UP.NEW_NAME)
 
         def prog(got, total):
             t = f"Скачиваю версию {info['version']}: {got / 1048576:.1f}"
@@ -832,7 +832,7 @@ class App(tk.Tk):
                     UP.download(info["url"], dest, prog, info.get("size"))
                     path = dest
                 except PermissionError:
-                    path = os.path.join(UP.tempfile.gettempdir(), "Pocherk.new.exe")
+                    path = os.path.join(UP.tempfile.gettempdir(), UP.NEW_NAME)
                     UP.download(info["url"], path, prog, info.get("size"))
                 self.q.put(("upd_prog", "Устанавливаю — программа перезапустится…"))
                 self.q.put(("upd_ready", path))
@@ -842,12 +842,11 @@ class App(tk.Tk):
 
 
 def main():
-    if UP.frozen():  # подчищаем остатки прошлого обновления
-        for p in (sys.executable + ".old", os.path.join(os.path.dirname(sys.executable), "Pocherk.new.exe")):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+    if "--finish-update" in sys.argv:  # мы — скачанная новая копия, заканчиваем обновление
+        i = sys.argv.index("--finish-update")
+        UP.finish_update(sys.argv[i + 1], sys.argv[i + 2] if len(sys.argv) > i + 2 else "")
+        return
+    UP.cleanup_later()
     if sys.platform.startswith("win"):
         try:
             import ctypes
