@@ -829,11 +829,11 @@ class App(tk.Tk):
         def work():
             try:
                 try:
-                    UP.download(info["url"], dest, prog)
+                    UP.download(info["url"], dest, prog, info.get("size"))
                     path = dest
                 except PermissionError:
                     path = os.path.join(UP.tempfile.gettempdir(), "Pocherk.new.exe")
-                    UP.download(info["url"], path, prog)
+                    UP.download(info["url"], path, prog, info.get("size"))
                 self.q.put(("upd_prog", "Устанавливаю — программа перезапустится…"))
                 self.q.put(("upd_ready", path))
             except Exception as e:
@@ -842,6 +842,12 @@ class App(tk.Tk):
 
 
 def main():
+    if UP.frozen():  # подчищаем остатки прошлого обновления
+        for p in (sys.executable + ".old", os.path.join(os.path.dirname(sys.executable), "Pocherk.new.exe")):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
     if sys.platform.startswith("win"):
         try:
             import ctypes
