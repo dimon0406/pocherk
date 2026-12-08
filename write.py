@@ -408,15 +408,31 @@ def dot_path(c, r=0.22):
     return np.column_stack([c[0] + r * np.cos(a), c[1] + r * np.sin(a)])
 
 
+def rotate_points(p, cfg, deg):
+    """Поворот страницы по часовой стрелке на deg (0/90/180/270)."""
+    W, H = cfg.page_w, cfg.page_h
+    x, y = p[:, 0], p[:, 1]
+    if deg == 90:
+        return np.column_stack([H - y, x])
+    if deg == 180:
+        return np.column_stack([W - x, H - y])
+    if deg == 270:
+        return np.column_stack([y, W - x])
+    return p
+
+
 def write_svg(strokes, cfg, path):
+    deg = int(getattr(cfg, "rotate", 0) or 0) % 360
+    W, H = (cfg.page_h, cfg.page_w) if deg in (90, 270) else (cfg.page_w, cfg.page_h)
     parts = []
     for p in strokes:
         if len(p) == 1:
             p = dot_path(p[0])
+        p = rotate_points(np.asarray(p, float), cfg, deg)
         d = "M" + " L".join(f"{x:.2f} {y:.2f}" for x, y in p)
         parts.append(f'<path d="{d}"/>')
-    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{cfg.page_w}mm" height="{cfg.page_h}mm" '
-           f'viewBox="0 0 {cfg.page_w} {cfg.page_h}">\n'
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}mm" height="{H}mm" '
+           f'viewBox="0 0 {W} {H}">\n'
            f'<g fill="none" stroke="#1a237e" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round">\n'
            + "\n".join(parts) + "\n</g>\n</svg>\n")
     with open(path, "w", encoding="utf-8") as f:
@@ -463,7 +479,7 @@ def write_preview(strokes, cfg, path, pn):
 
 DEFAULTS = dict(ruling="kletka", page="170x205", pitch=None, xh=None, side="right", outer=22.0,
                 inner=6.0, first=None, bottom=7.0, indent=8.0, connect=0.6, mess=1.0, fatigue=1.0, seed=None,
-                style="cursive", mix=0.5)
+                style="cursive", mix=0.5, rotate=0)
 
 
 def make_cfg(**kw):
@@ -515,6 +531,8 @@ def main():
     ap.add_argument("--mess", type=float, default=1.0, help="сила разброса (1 — норм, 1.5 — небрежно)")
     ap.add_argument("--fatigue", type=float, default=1.0, help="«усталость» к концу страницы")
     ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0,
+                    help="повернуть SVG по часовой (если тетрадь лежит на коврике боком)")
     a = vars(ap.parse_args())
     text_path, glyphs_path, out = a.pop("text"), a.pop("glyphs"), a.pop("out")
     cfg = make_cfg(**a)

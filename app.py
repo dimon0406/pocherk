@@ -605,23 +605,27 @@ class App(tk.Tk):
         put(2, 1, combo("side", "Справа", ["Справа", "Слева", "Чередовать"]))
         lab(2, 2, "Лист, мм")
         put(2, 3, ttk.Entry(opts, textvariable=var("page", "170x205"), width=8))
+        lab(3, 0, "Поворот SVG")
+        put(3, 1, combo("rotate", "0°", ["0°", "90°", "180°", "270°"]))
+        ttk.Label(opts, text="если тетрадь лежит боком", style="Muted.TLabel").grid(row=3, column=2, columnspan=2,
+                                                                                   sticky="w", padx=(12, 0))
 
-        ttk.Label(opts, text="Размеры, мм", style="Strong.TLabel").grid(row=3, column=0, columnspan=4,
+        ttk.Label(opts, text="Размеры, мм", style="Strong.TLabel").grid(row=4, column=0, columnspan=4,
                                                                        sticky="w", pady=(10, 6))
-        lab(4, 0, "Буквы")
-        put(4, 1, spin("xh", "", 2.0, 7.0, 0.1))
-        lab(4, 2, "Строки")
-        put(4, 3, spin("pitch", "10", 4, 20, 0.5))
-        lab(5, 0, "1-я строка")
-        put(5, 1, spin("first", "15", 3, 40, 0.5))
-        lab(5, 2, "Поля")
-        put(5, 3, spin("outer", "22", 0, 50, 1))
-        lab(6, 0, "У корешка")
-        put(6, 1, spin("inner", "6", 0, 30, 1))
-        lab(6, 2, "Абзац")
-        put(6, 3, spin("indent", "8", 0, 30, 1))
+        lab(5, 0, "Буквы")
+        put(5, 1, spin("xh", "", 2.0, 7.0, 0.1))
+        lab(5, 2, "Строки")
+        put(5, 3, spin("pitch", "10", 4, 20, 0.5))
+        lab(6, 0, "1-я строка")
+        put(6, 1, spin("first", "15", 3, 40, 0.5))
+        lab(6, 2, "Поля")
+        put(6, 3, spin("outer", "22", 0, 50, 1))
+        lab(7, 0, "У корешка")
+        put(7, 1, spin("inner", "6", 0, 30, 1))
+        lab(7, 2, "Абзац")
+        put(7, 3, spin("indent", "8", 0, 30, 1))
 
-        ttk.Label(opts, text="Характер письма", style="Strong.TLabel").grid(row=7, column=0, columnspan=4,
+        ttk.Label(opts, text="Характер письма", style="Strong.TLabel").grid(row=8, column=0, columnspan=4,
                                                                            sticky="w", pady=(10, 4))
 
         def scale(r, key, default, lo, hi, title, lt, rt):
@@ -634,10 +638,10 @@ class App(tk.Tk):
             ttk.Label(fr, text=rt, style="Muted.TLabel").pack(side="left")
             put(r, 1, fr, span=3)
 
-        scale(8, "connect", 0.6, 0.0, 1.0, "Слитность", "раздельно", "слитно")
-        scale(9, "mix", 0.5, 0.0, 1.0, "Печатных*", "меньше", "больше")
-        scale(10, "mess", 1.0, 0.4, 2.0, "Небрежность", "аккуратно", "небрежно")
-        ttk.Label(opts, text="* для стиля «Вперемешку»", style="Muted.TLabel").grid(row=11, column=0,
+        scale(9, "connect", 0.6, 0.0, 1.0, "Слитность", "раздельно", "слитно")
+        scale(10, "mix", 0.5, 0.0, 1.0, "Печатных*", "меньше", "больше")
+        scale(11, "mess", 1.0, 0.4, 2.0, "Небрежность", "аккуратно", "небрежно")
+        ttk.Label(opts, text="* для стиля «Вперемешку»", style="Muted.TLabel").grid(row=12, column=0,
                                                                                    columnspan=4, sticky="w",
                                                                                    pady=(4, 0))
 
@@ -692,6 +696,7 @@ class App(tk.Tk):
                 connect=float(self.vars["connect"].get()), mess=float(self.vars["mess"].get()),
                 style={"Курсив": "cursive", "Печатные": "print", "Вперемешку": "mixed"}[self.vars["style"].get()],
                 mix=float(self.vars["mix"].get()),
+                rotate=int(self.vars["rotate"].get().rstrip("°") or 0),
                 side=side, seed=self.seed)
             self.pages, _, missing = WR.generate(self.text.get("1.0", "end-1c"), self.data, self.cfg)
         except Exception as e:
