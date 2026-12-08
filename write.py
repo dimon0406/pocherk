@@ -303,64 +303,176 @@ class Writer:
         self.n_conn = Noise(rng)
         self.page_slant = rng.gauss(0, 0.8)
 
+    # ---------- слитное письмо
+    @staticmethod
+    def _arclen(p):
+        return float(np.hypot(*np.diff(p, axis=0).T).sum()) if len(p) > 1 else 0.0
+
+    def _analyze(self, strokes):
+        """Основные штрихи (не точки/крышечки) и их тип: открытый/замкнутый."""
+        xh = self.h.xh
+        info = []
+        for i, p in enumerate(strokes):
+            if len(p) < 2 or self._arclen(p) < 0.45 * xh:
+                continue
+            closed = np.linalg.norm(p[0] - p[-1]) < 0.3 * xh and self._arclen(p) > 1.2 * xh
+            info.append((i, closed))
+        return info
+
+    def _entry_candidates(self, strokes, info):
+        """(точка, индекс штриха, тип): концы открытых штрихов и точки замкнутых."""
+        c = []
+        for i, closed in info:
+            p = strokes[i]
+            if closed:
+                for j in range(0, len(p) - 1, max(1, len(p) // 24)):
+                    c.append((p[j], i, ("loop", j)))
+            else:
+                c.append((p[0], i, ("start", 0)))
+                c.append((p[-1], i, ("end", 0)))
+        return c
+
+    @staticmethod
+    def _orient_loop(p, j):
+        """Замкнутый штрих: начать с точки j, против часовой (как пишут «о», «а»)."""
+        q = np.vstack([p[j:-1], p[:j + 1]]) if j else p.copy()
+        area = np.sum(q[:-1, 0] * q[1:, 1] - q[1:, 0] * q[:-1, 1])
+        return q if area > 0 else q[::-1]
+
+    def _layout_letter(self, strokes, entry):
+        """Упорядочить штрихи буквы: входной первым (начинается во входе), выходной последним.
+        entry: (точка, индекс, тип) или None. Возвращает (штрихи, точка выхода или None)."""
+        xh = self.h.xh
+        S = [p.copy() for p in strokes]
+        info = self._analyze(S)
+        if not info:
+            return S, None
+        main = {i for i, _ in info}
+        closed = {i for i, c in info if c}
+        first = None
+        if entry is not None:
+            _, ei, kind = entry
+            if kind[0] == "loop":
+                S[ei] = self._orient_loop(S[ei], kind[1])
+            elif kind[0] == "end":
+                S[ei] = S[ei][::-1]
+            first = ei
+        # выход: самый правый конец открытого основного штриха (не тот, где вошли)
+        best = None
+        for i in main:
+            p = S[i]
+            if i in closed:
+                continue
+            ends = [(p[-1], i, False)] if i == first else [(p[0], i, True), (p[-1], i, False)]
+            for pt, idx, rev in ends:
+                score = pt[0] - 0.25 * pt[1]
+                if best is None or score > best[0]:
+                    best = (score, idx, rev)
+        exit_i = None
+        if best is not None:
+            _, exit_i, rev = best
+            if rev:
+                S[exit_i] = S[exit_i][::-1]
+        elif first is not None:
+            exit_i = first  # одна петля («о»): выходим там же, где вошли — сверху
+        else:
+            # петля без входа: начнём с верхней правой точки
+            i = next(iter(closed))
+            p = S[i]
+            j = int(np.argmax(p[:-1, 0] + p[:-1, 1]))
+            S[i] = self._orient_loop(p, j)
+            exit_i = i
+        order = ([first] if first is not None else []) + \
+                [i for i in range(len(S)) if i not in (first, exit_i)] + \
+                ([exit_i] if exit_i is not None and exit_i != first else [])
+        if exit_i == first and first is not None and len(order) > 1:
+            # единственный основной штрих и вход и выход: метки (точки) рисуем до него
+            order = [i for i in range(len(S)) if i != first] + [first]
+            entry_first = False
+        else:
+            entry_first = True
+        S2 = [S[i] for i in order]
+        ex = S2[-1][-1] if exit_i is not None and len(S2[-1]) > 1 else None
+        return S2, ex, entry_first
+
     def word(self, text, x_world, fatigue):
-        """Рисует слово. Возвращает (штрихи в локальных координатах, ширина)."""
+        """Рисует слово. Возвращает (штрихи, правый край, правый край основной части)."""
         h, r, xh = self.h, self.rng, self.h.xh
-        cursive = min(1.0, max(0.0, self.connect + 0.35 * self.n_conn(x_world / 60 + fatigue * 7)))
+        cursive = min(1.0, max(0.0, self.connect + 0.25 * self.n_conn(x_world / 60 + fatigue * 7)))
         strokes = []
         prev = None
         right = 0.0
-        x = 0.0
         for ch in text:
-            slant = (self.page_slant + 1.3 * h.mess * self.n_slant((x_world + x) / 45)
+            slant = (self.page_slant + 1.3 * h.mess * self.n_slant((x_world + right) / 45)
                      + r.gauss(0, 0.6 * h.mess) + 1.0 * fatigue)
             inst = h.instance(ch, slant, fatigue)
             if inst is None:
                 continue
-            st = inst["strokes"]
+            st = [np.asarray(p, float) for p in inst["strokes"]]
             lo, hi = band_extent(st, xh)
-            can = (prev is not None and ch in LETTERS and prev["ch"] in LETTERS
-                   and inst["style"] == "cursive" and prev["style"] == "cursive"
-                   and prev.get("exit") is not None and inst.get("entry") is not None
-                   and r.random() < cursive)
-            base = 0.22 if inst["style"] == "cursive" and prev is not None and prev["style"] == "cursive" else 0.28
+            is_c = inst["style"] == "cursive" and ch in LETTERS
+            both = prev is not None and is_c and prev["cursive"] and prev["exit"] is not None
+            base = 0.24 if both else 0.3
             gap = max(0.08, xh * (base + r.gauss(0, 0.05 * h.mess)))
             if ch in ".,:;!?»)":
                 gap *= 0.5
             off_nat = 0.0 if prev is None else prev["band_hi"] + gap - lo
-            if can:
-                ex, en = prev["exit_w"], inst["entry"]
-                dx = en[0] + off_nat - ex[0]
-                dy = en[1] - ex[1]
-                # соединяем только «хвост к хвосту»: оба конца в нижней части строки и близко друг к другу
-                can = (-0.25 * xh < ex[1] < 0.6 * xh and -0.25 * xh < en[1] < 0.75 * xh
-                       and -0.1 * xh < dx < 0.7 * xh and abs(dy) < 0.5 * xh
-                       and en[0] < 0.35 * max(hi - lo, 0.5) + lo
-                       and ex[0] > prev["x0"] + 0.6 * prev["w"])
-            if prev is None:
-                off = 0.0
-            elif can:
-                off = off_nat - min(max(dx, 0) * 0.35, 0.15 * xh)
+            entry = None
+            connect = both and r.random() < cursive
+            if connect:
+                ex = prev["exit"]
+                info = self._analyze(st)
+                cands = self._entry_candidates(st, info)
+                target = xh * r.uniform(0.4, 0.65)
+                best = None
+                for pt, i, kind in cands:
+                    dx = pt[0] + off_nat - ex[0]
+                    dy = pt[1] - ex[1]
+                    w = pt[0] - lo  # чуть предпочитаем левую часть буквы
+                    cost = abs(dx - target) + 0.7 * abs(dy) + 0.15 * w
+                    if best is None or cost < best[0]:
+                        best = (cost, pt, i, kind, dx, dy)
+                if best is None or abs(best[5]) > 1.1 * xh or best[4] > 1.6 * xh:
+                    connect = False
+                else:
+                    _, pt, i, kind, dx, dy = best
+                    shift = np.clip(target - dx, -0.08 * xh, 0.35 * xh)
+                    off_nat = off_nat + shift
+                    entry = (pt, i, kind)
+            if is_c:
+                st, ex_pt, entry_first = self._layout_letter(st, entry if connect else None)
             else:
-                off = off_nat
+                ex_pt, entry_first = None, True
+            off = off_nat
             st = [p + [off, 0] for p in st]
-            if can:
+            if connect and entry_first:
                 a = strokes.pop()
                 b = st[0]
-                d0 = tame(direction(a, True))
-                d1 = tame(direction(b, False))
                 p0, p3 = a[-1], b[0]
-                Ld = np.linalg.norm(p3 - p0)
-                conn = bezier(p0, p0 + d0 * Ld * 0.45, p3 - d1 * Ld * 0.45, p3)
-                merged = np.vstack([a, conn[1:-1], b])
-                st = [merged] + st[1:]
+                L_ = np.linalg.norm(p3 - p0)
+                d0 = tame(direction(a, True))
+                d1 = direction(b, False)
+                conn = bezier(p0, p0 + d0 * L_ * 0.4, p3 - d1 * L_ * 0.3, p3, n=12)
+                st = [np.vstack([a, conn[1:-1], b])] + st[1:]
+            elif connect and not entry_first:
+                # сначала метки, потом основной штрих с подводкой — переставим подводку на основной
+                a = strokes.pop()
+                b = st[-1]
+                p0, p3 = a[-1], b[0]
+                L_ = np.linalg.norm(p3 - p0)
+                conn = bezier(p0, p0 + tame(direction(a, True)) * L_ * 0.4,
+                              p3 - direction(b, False) * L_ * 0.3, p3, n=12)
+                strokes.append(np.vstack([a, conn[1:-1], b]))
+                strokes.extend(st[:-1])
+                # выход остаётся в конце основного штриха, но он уже не последний — переносим
+                last = strokes.pop(len(strokes) - len(st[:-1]) - 1)
+                strokes.append(last)
+                st = []
             strokes.extend(st)
-            pts = np.vstack(st)
-            ext = None
-            if inst.get("exit") is not None:
-                ext = st[-1][-1]
-            prev = {"ch": ch, "style": inst["style"], "exit": inst.get("exit"), "exit_w": ext, "band_hi": hi + off,
-                    "x0": off, "w": pts[:, 0].max() - off}
+            pts = np.vstack([p for p in strokes[-max(1, len(inst["strokes"])):]]) if st == [] else np.vstack(st)
+            prev = {"ch": ch, "cursive": is_c,
+                    "exit": (ex_pt + [off, 0]) if ex_pt is not None else None,
+                    "band_hi": hi + off, "x0": off, "w": pts[:, 0].max() - off}
             right = max(right, pts[:, 0].max())
         return strokes, right, (prev["band_hi"] if prev else 0.0)
 
@@ -546,7 +658,7 @@ def write_preview(strokes, cfg, path, pn):
 
 
 DEFAULTS = dict(ruling="kletka", page="170x205", pitch=None, xh=None, side="right", outer=22.0,
-                inner=6.0, first=None, bottom=7.0, indent=8.0, connect=0.6, mess=1.0, fatigue=1.0, seed=None,
+                inner=6.0, first=None, bottom=7.0, indent=8.0, connect=0.9, mess=1.0, fatigue=1.0, seed=None,
                 style="cursive", mix=0.5, rotate=0)
 
 
