@@ -89,14 +89,35 @@ def read_page_code(page):
     return n
 
 
-def ink_mask(page):
-    # красный канал: синие/чёрные чернила тёмные, светло-красные направляющие — белые
+def ink_mask(page, scale=None):
+    """Маска чернил. Убирает розовые направляющие и тени (в т.ч. резкие) по цвету.
+
+    1) кандидаты — всё заметно темнее локального фона в красном канале;
+    2) если чернила синие — «ядро» берём только синеватые пиксели, затем
+       добираем края штрихов рядом с ядром; серые тени и розовые линии отпадают.
+    """
+    S_ = scale or S
     r = page[:, :, 2].astype(np.float32)
-    k = int(3 * S) | 1
+    k = int(3 * S_) | 1
     bg = cv2.dilate(r, np.ones((k, k), np.uint8))
     bg = cv2.GaussianBlur(bg, (k, k), 0)
-    norm = r / np.maximum(bg, 1)
-    return norm < 0.72
+    cand = (r / np.maximum(bg, 1)) < 0.72
+    diff = page[:, :, 2].astype(np.int16) - page[:, :, 0].astype(np.int16)  # R - B
+    if not cand.any():
+        return cand
+    med = float(np.median(diff[cand]))
+    if med < -6:  # синяя ручка
+        core = cand & (diff < -3)
+        g = max(1, int(round(0.3 * S_)))
+        near = cv2.dilate(core.astype(np.uint8), np.ones((2 * g + 1, 2 * g + 1), np.uint8)) > 0
+        # компоненты, в которых заметная доля синего, берём целиком (кроме явно розового)
+        n, lab, st, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8), 8)
+        core_cnt = np.bincount(lab[core], minlength=n)
+        frac = core_cnt / np.maximum(st[:, 4], 1)
+        good = frac > 0.12
+        good[0] = False
+        return core | (cand & near & (diff < 12)) | (good[lab] & (diff < 12))
+    return cand & (diff < 8)  # чёрная/другая ручка: убираем только розовое
 
 
 # ---------------------------------------------------------------- скелет -> штрихи
