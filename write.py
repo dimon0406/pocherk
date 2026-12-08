@@ -92,12 +92,77 @@ def bezier(p0, p1, p2, p3, n=14):
 
 # ------------------------------------------------------------------ почерк
 
+DESC_LOWER = set("дзруфцщ")
+DESC_UPPER = set("ДЗУЦЩ")
+X_LETTERS = set("агежиклмнопстхчшъыьэюя")
+
+
+def _chaikin(p, n=2):
+    for _ in range(n):
+        if len(p) < 3:
+            return p
+        q = 0.75 * p[:-1] + 0.25 * p[1:]
+        r = 0.25 * p[:-1] + 0.75 * p[1:]
+        mid = np.empty((2 * len(q), 2))
+        mid[0::2], mid[1::2] = q, r
+        p = np.vstack([p[:1], mid, p[-1:]])
+    return p
+
+
+def normalize_glyphs(styles):
+    """Выравнивает буквы с бланка: низ — на базовую линию, высоту строчных — ближе к средней,
+    сглаживает зазубрины скана. Возвращает новый словарь."""
+    out = {}
+    for st_name, g in styles.items():
+        G = {}
+        for ch, vs in g.items():
+            G[ch] = [{"strokes": [np.array(s, float) for s in v["strokes"]], **{k: v[k] for k in v if k != "strokes"}}
+                     for v in vs]
+        # сдвиг по вертикали: буквы без выносных вниз ставим низом на линию
+        offs = []
+        for ch, vs in G.items():
+            if not ch.isalpha() or ch in DESC_LOWER or ch in DESC_UPPER:
+                continue
+            for v in vs:
+                ymin = min(s[:, 1].min() for s in v["strokes"])
+                offs.append(ymin)
+                for s in v["strokes"]:
+                    s[:, 1] -= ymin
+        typical = float(np.median(offs)) if offs else 0.0
+        for ch, vs in G.items():
+            if ch in DESC_LOWER or ch in DESC_UPPER:
+                for v in vs:
+                    for s in v["strokes"]:
+                        s[:, 1] -= typical
+        # высота строчных: подтягиваем к медиане наполовину
+        hs = [max(s[:, 1].max() for s in v["strokes"]) for ch in X_LETTERS for v in G.get(ch, [])]
+        med = float(np.median(hs)) if hs else None
+        if med:
+            for ch, vs in G.items():
+                if not ch.islower():
+                    continue
+                for v in vs:
+                    if ch in X_LETTERS:
+                        hh = max(s[:, 1].max() for s in v["strokes"])
+                        k = (med / hh) ** 0.6 if hh > 0.3 else 1.0
+                    else:
+                        k = 1.0
+                    for s in v["strokes"]:
+                        s *= k
+        # сглаживание
+        for ch, vs in G.items():
+            for v in vs:
+                v["strokes"] = [(_chaikin(resample(s, 0.3)) if len(s) > 2 else s).tolist() for s in v["strokes"]]
+        out[st_name] = G
+    return out
+
+
 class Hand:
     """style: "cursive" — прописью, "print" — печатными, "mixed" — вперемешку (mix — доля печатных)."""
 
     def __init__(self, data, xh_target, rng, mess=1.0, style="cursive", mix=0.5):
         data = L.normalize(data)
-        self.sets = data["styles"]
+        self.sets = normalize_glyphs(data["styles"])
         self.scale = xh_target / data["meta"]["xheight"]
         self.xh = xh_target
         self.rng = rng
@@ -153,12 +218,12 @@ class Hand:
             return None
         g = self.pick(st_name, key)
         r, m = self.rng, self.mess
-        s = self.scale * extra * (1 + r.gauss(0, 0.035 * m) + 0.05 * fatigue)
+        s = self.scale * extra * (1 + r.gauss(0, 0.025 * m) + 0.04 * fatigue)
         sx = s * (1 + r.gauss(0, 0.03 * m))
         sh = math.tan(math.radians(slant_deg))
-        rot = math.radians(r.gauss(0, 1.0 * m))
+        rot = math.radians(r.gauss(0, 0.6 * m))
         cr, sr = math.cos(rot), math.sin(rot)
-        A = (0.07 + 0.05 * fatigue) * m * s
+        A = (0.035 + 0.03 * fatigue) * m * s
         k1, k2, k3, k4 = (r.uniform(0.9, 1.8) for _ in range(4))
         ph1, ph2 = r.uniform(0, 6.3), r.uniform(0, 6.3)
         out = []
@@ -177,7 +242,7 @@ class Hand:
                 # тремор пера
                 seg = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(p, axis=0).T))])
                 ph = r.uniform(0, 100)
-                w = 0.035 * m * np.array([math.sin(1.9 * t + ph) + 0.5 * math.sin(4.3 * t + 2 * ph) for t in seg])
+                w = 0.012 * m * np.array([math.sin(1.9 * t + ph) + 0.5 * math.sin(4.3 * t + 2 * ph) for t in seg])
                 d = np.gradient(p, axis=0)
                 n = np.linalg.norm(d, axis=1, keepdims=True)
                 n[n == 0] = 1
@@ -236,7 +301,7 @@ class Writer:
         self.connect = connect
         self.n_slant = Noise(rng)
         self.n_conn = Noise(rng)
-        self.page_slant = rng.gauss(0, 1.2)
+        self.page_slant = rng.gauss(0, 0.8)
 
     def word(self, text, x_world, fatigue):
         """Рисует слово. Возвращает (штрихи в локальных координатах, ширина)."""
@@ -247,8 +312,8 @@ class Writer:
         right = 0.0
         x = 0.0
         for ch in text:
-            slant = (self.page_slant + 2.2 * h.mess * self.n_slant((x_world + x) / 45)
-                     + r.gauss(0, 0.9 * h.mess) + 1.5 * fatigue)
+            slant = (self.page_slant + 1.3 * h.mess * self.n_slant((x_world + x) / 45)
+                     + r.gauss(0, 0.6 * h.mess) + 1.0 * fatigue)
             inst = h.instance(ch, slant, fatigue)
             if inst is None:
                 continue
@@ -258,23 +323,26 @@ class Writer:
                    and inst["style"] == "cursive" and prev["style"] == "cursive"
                    and prev.get("exit") is not None and inst.get("entry") is not None
                    and r.random() < cursive)
+            base = 0.22 if inst["style"] == "cursive" and prev is not None and prev["style"] == "cursive" else 0.28
+            gap = max(0.08, xh * (base + r.gauss(0, 0.05 * h.mess)))
+            if ch in ".,:;!?»)":
+                gap *= 0.5
+            off_nat = 0.0 if prev is None else prev["band_hi"] + gap - lo
             if can:
                 ex, en = prev["exit_w"], inst["entry"]
-                w_prev = prev["w"]
-                ok = (-0.35 * xh < ex[1] < 1.3 * xh and -0.35 * xh < en[1] < 1.3 * xh
-                      and en[0] < 0.45 * max(hi, 0.5) and ex[0] > prev["x0"] + 0.55 * w_prev)
-                can = ok
+                dx = en[0] + off_nat - ex[0]
+                dy = en[1] - ex[1]
+                # соединяем только «хвост к хвосту»: оба конца в нижней части строки и близко друг к другу
+                can = (-0.25 * xh < ex[1] < 0.6 * xh and -0.25 * xh < en[1] < 0.75 * xh
+                       and -0.1 * xh < dx < 0.7 * xh and abs(dy) < 0.5 * xh
+                       and en[0] < 0.35 * max(hi - lo, 0.5) + lo
+                       and ex[0] > prev["x0"] + 0.6 * prev["w"])
             if prev is None:
                 off = 0.0
             elif can:
-                cl = xh * r.uniform(0.15, 0.4)
-                off = max(prev["exit_w"][0] + cl - inst["entry"][0], prev["band_hi"] + 0.1 * xh - lo)
+                off = off_nat - min(max(dx, 0) * 0.35, 0.15 * xh)
             else:
-                base = 0.18 if inst["style"] == "cursive" and prev["style"] == "cursive" else 0.26
-                gap = max(0.05, xh * (base + r.gauss(0, 0.07 * h.mess)))
-                if ch in ".,:;!?»)":
-                    gap *= 0.5
-                off = prev["band_hi"] + gap - lo
+                off = off_nat
             st = [p + [off, 0] for p in st]
             if can:
                 a = strokes.pop()
