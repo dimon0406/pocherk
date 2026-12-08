@@ -39,7 +39,7 @@ jobs:
         run: >
           pyinstaller --noconfirm --clean --onefile --windowed --name Pocherk --icon pocherk.ico
           --add-data "pocherk.ico;." --add-data "blank_cursive.pdf;." --add-data "blank_print.pdf;."
-          --collect-data pyphen --hidden-import PIL._tkinter_finder app.py
+          --collect-data pyphen --collect-data sv_ttk --hidden-import PIL._tkinter_finder app.py
 
       - name: Smoke test (imports)
         run: python -c "import app, extract, write, updater; print('ok')"
