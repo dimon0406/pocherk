@@ -93,8 +93,20 @@ def bezier(p0, p1, p2, p3, n=14):
 # ------------------------------------------------------------------ почерк
 
 DESC_LOWER = set("дзруфцщ")
+# Соединения в русской прописи: почти все буквы соединяются со следующей снизу,
+# «о», «в», «ю», «ь», «ъ» — сверху; «л», «м», «я» начинаются крючком снизу;
+# овальные буквы начинаются сверху справа на овале, остальные — палочкой сверху.
+UPPER_EXIT = set("овюьъОВЮ")
+BOTTOM_ENTRY = set("лмяЛМЯ")
+OVAL_ENTRY = set("аодфсеёэАОДФСЕЁЭ")
 DESC_UPPER = set("ДЗУЦЩ")
 X_LETTERS = set("агежиклмнопстхчшъыьэюя")
+
+
+def resample_cloud(p, n):
+    if len(p) >= n:
+        return p[np.linspace(0, len(p) - 1, n).astype(int)]
+    return p
 
 
 def _chaikin(p, n=2):
@@ -109,7 +121,7 @@ def _chaikin(p, n=2):
     return p
 
 
-def normalize_glyphs(styles):
+def normalize_glyphs(styles, mess=1.0):
     """Выравнивает буквы с бланка: низ — на базовую линию, высоту строчных — ближе к средней,
     сглаживает зазубрины скана. Возвращает новый словарь."""
     out = {}
@@ -144,7 +156,7 @@ def normalize_glyphs(styles):
                 for v in vs:
                     if ch in X_LETTERS:
                         hh = max(s[:, 1].max() for s in v["strokes"])
-                        k = (med / hh) ** 0.6 if hh > 0.3 else 1.0
+                        k = (med / hh) ** (0.6 + 0.4 * max(0.0, 1.0 - mess)) if hh > 0.3 else 1.0
                     else:
                         k = 1.0
                     for s in v["strokes"]:
@@ -162,7 +174,8 @@ class Hand:
 
     def __init__(self, data, xh_target, rng, mess=1.0, style="cursive", mix=0.5):
         data = L.normalize(data)
-        self.sets = normalize_glyphs(data["styles"])
+        self.sets = normalize_glyphs(data["styles"], mess)
+        self.allowed = self._typical_variants(mess)
         self.scale = xh_target / data["meta"]["xheight"]
         self.xh = xh_target
         self.rng = rng
@@ -202,9 +215,39 @@ class Hand:
         self.missing.add(ch)
         return None, None, 1.0
 
+    def _typical_variants(self, mess):
+        """Для каждой буквы — варианты, похожие на «среднюю» форму.
+        Явные выбросы (случайно испорченная буква) отбрасываются всегда,
+        а чем ниже небрежность, тем меньше вариантов остаётся."""
+        out = {}
+        for st, g in self.sets.items():
+            for ch, vs in g.items():
+                n = len(vs)
+                if n <= 2:
+                    out[(st, ch)] = list(range(n))
+                    continue
+                clouds = []
+                for v in vs:
+                    pts = np.vstack([np.asarray(s, float) for s in v["strokes"]])
+                    pts = pts - [pts[:, 0].mean(), 0]
+                    clouds.append(resample_cloud(pts, 80))
+                D = np.zeros((n, n))
+                for i in range(n):
+                    for j in range(i + 1, n):
+                        a, b = clouds[i], clouds[j]
+                        d = np.sqrt(((a[:, None, :] - b[None, :, :]) ** 2).sum(-1))
+                        D[i, j] = D[j, i] = 0.5 * (d.min(1).mean() + d.min(0).mean())
+                score = D.sum(1) / (n - 1)
+                order = list(np.argsort(score))
+                med = float(np.median(score))
+                keep = [i for i in order if score[i] <= 1.8 * med] or order[:2]
+                k = n if mess >= 0.8 else max(2, int(round(n * (0.4 + 0.6 * mess / 0.8))))
+                out[(st, ch)] = [int(i) for i in keep[:k]]
+        return out
+
     def pick(self, st, ch):
         vs = self.sets[st][ch]
-        idx = list(range(len(vs)))
+        idx = self.allowed.get((st, ch)) or list(range(len(vs)))
         k = (st, ch)
         free = [i for i in idx if i not in self.recent[k]] or idx
         i = self.rng.choice(free)
@@ -339,7 +382,7 @@ class Writer:
         area = np.sum(q[:-1, 0] * q[1:, 1] - q[1:, 0] * q[:-1, 1])
         return q if area > 0 else q[::-1]
 
-    def _layout_letter(self, strokes, entry):
+    def _layout_letter(self, strokes, entry, ch=""):
         """Упорядочить штрихи буквы: входной первым (начинается во входе), выходной последним.
         entry: (точка, индекс, тип) или None. Возвращает (штрихи, точка выхода или None)."""
         xh = self.h.xh
@@ -365,7 +408,7 @@ class Writer:
                 continue
             ends = [(p[-1], i, False)] if i == first else [(p[0], i, True), (p[-1], i, False)]
             for pt, idx, rev in ends:
-                score = pt[0] - 0.25 * pt[1]
+                score = pt[0] + 0.8 * pt[1] if ch in UPPER_EXIT else pt[0] - 0.8 * pt[1]
                 if best is None or score > best[0]:
                     best = (score, idx, rev)
         exit_i = None
@@ -426,10 +469,18 @@ class Writer:
                 target = xh * r.uniform(0.4, 0.65)
                 best = None
                 for pt, i, kind in cands:
+                    if kind[0] == "loop" and ch not in OVAL_ENTRY:
+                        continue
                     dx = pt[0] + off_nat - ex[0]
                     dy = pt[1] - ex[1]
-                    w = pt[0] - lo  # чуть предпочитаем левую часть буквы
-                    cost = abs(dx - target) + 0.7 * abs(dy) + 0.15 * w
+                    w = pt[0] - lo
+                    if ch in BOTTOM_ENTRY:        # крючок снизу
+                        bias = 0.9 * max(0.0, pt[1]) + 0.3 * w
+                    elif ch in OVAL_ENTRY:        # начало овала — сверху справа
+                        bias = 0.9 * max(0.0, 0.9 * xh - pt[1])
+                    else:                         # палочка с верхней строки
+                        bias = 0.9 * max(0.0, 0.9 * xh - pt[1]) + 0.35 * w
+                    cost = abs(dx - target) + 0.25 * abs(dy) + bias
                     if best is None or cost < best[0]:
                         best = (cost, pt, i, kind, dx, dy)
                 if best is None or abs(best[5]) > 1.1 * xh or best[4] > 1.6 * xh:
@@ -440,7 +491,7 @@ class Writer:
                     off_nat = off_nat + shift
                     entry = (pt, i, kind)
             if is_c:
-                st, ex_pt, entry_first = self._layout_letter(st, entry if connect else None)
+                st, ex_pt, entry_first = self._layout_letter(st, entry if connect else None, ch)
             else:
                 ex_pt, entry_first = None, True
             off = off_nat
