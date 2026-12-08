@@ -71,32 +71,47 @@ def download(url, dest, progress=None, expected=None):
 
 
 def install_and_restart(new_exe):
-    """После выхода программы: старый exe -> .old, новый на его место, запуск.
-    Если что-то пошло не так — возвращает старый exe обратно."""
+    """После полного выхода программы: старый exe -> .old, новый на его место, запуск через Проводник.
+
+    - ждём, пока завершатся оба процесса onefile-сборки (загрузчик и Python), иначе Windows даёт
+      переименовать ещё работающий exe и новая копия стартует слишком рано;
+    - запускаем через explorer.exe: новая копия получает окружение Проводника, а не наше,
+      и не пытается искать файлы в удалённой временной папке _MEI…;
+    - если замена не удалась — возвращаем старый exe.
+    """
     cur = sys.executable
     old = cur + ".old"
+    pids = {os.getpid(), os.getppid()}
+    wait_pids = "\n".join(
+        f""":w{p}
+tasklist /FI "PID eq {p}" /NH 2>nul | find " {p} " >nul
+if errorlevel 1 goto d{p}
+timeout /t 1 /nobreak >nul
+set /a n+=1
+if %n% lss 60 goto w{p}
+:d{p}""" for p in pids)
     bat = os.path.join(tempfile.gettempdir(), "pocherk_update.bat")
     with open(bat, "w", encoding="cp866", errors="replace") as f:
         f.write(f"""@echo off
 set n=0
-:wait
+{wait_pids}
 timeout /t 1 /nobreak >nul
+set n=0
+:mv
 del "{old}" >nul 2>nul
 move /y "{cur}" "{old}" >nul 2>nul
-if errorlevel 1 (
-  set /a n+=1
-  if %n% lss 30 goto wait
-  exit /b 1
-)
+if not errorlevel 1 goto moved
+timeout /t 1 /nobreak >nul
+set /a n+=1
+if %n% lss 30 goto mv
+goto run
+:moved
 move /y "{new_exe}" "{cur}" >nul 2>nul
-if errorlevel 1 (
-  move /y "{old}" "{cur}" >nul 2>nul
-)
-start "" "{cur}"
+if errorlevel 1 move /y "{old}" "{cur}" >nul 2>nul
+:run
+explorer.exe "{cur}"
 del "%~f0"
 """)
-    # Новая копия не должна наследовать служебные переменные текущего onefile-процесса,
-    # иначе она ищет свои файлы в уже удалённой временной папке _MEI…
     env = {k: v for k, v in os.environ.items()
            if not (k.startswith("_PYI") or k.startswith("_MEI") or k in ("TCL_LIBRARY", "TK_LIBRARY"))}
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
