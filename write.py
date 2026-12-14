@@ -879,7 +879,7 @@ SUP_DIGITS = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
 def prepare_text(text):
     """Удобный ввод: x^2 -> x², a*b -> a·b, … -> ..."""
     text = text.replace("…", "...").replace("\u00a0", " ")
-    text = re.sub(r"\^\(?(\d+)\)?", lambda m: m.group(1).translate(SUP_DIGITS), text)
+    text = re.sub(r"\^(?:\((\d+)\)|(\d+))", lambda m: (m.group(1) or m.group(2)).translate(SUP_DIGITS), text)
     text = re.sub(r"(?<=\S)\s*\*\s*(?=\S)", " · ", text)
     return text
 
