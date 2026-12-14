@@ -175,6 +175,7 @@ class App(tk.Tk):
         self.sheet_src = None
         self.upd_info = None
         self.settings = self._load_settings()
+        self.default = WR.load_default()
         self.vars = {}
         self.theme_var = tk.StringVar(value=self.settings.get("theme", "Системная"))
         self.bind("<<ThemeChanged>>", self._style_cfg, add="+")
@@ -199,11 +200,8 @@ class App(tk.Tk):
         self._recolor()
 
         self._load_glyphs()
-        if self.data and self.data["styles"]:
-            self.show("text")
-            self.after(300, lambda: self._generate(new_seed=False))
-        else:
-            self.show("blank")
+        self.show("text")
+        self.after(300, lambda: self._generate(new_seed=False))
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
         self.after(1500, lambda: self._check_updates(silent=True))
@@ -499,7 +497,8 @@ class App(tk.Tk):
         for style in ("cursive", "print"):
             g = styles.get(style)
             if not g:
-                self.st_lbl[style].configure(text="не загружен", style="Muted.TLabel")
+                self.st_lbl[style].configure(text="не загружен — пишется встроенным почерком",
+                                             style="Muted.TLabel")
                 continue
             n = sum(len(v) for v in g.values())
             miss = [c for c in L.STYLES[style]["chars"] if c not in g]
@@ -512,7 +511,9 @@ class App(tk.Tk):
             if not self.vars["xh"].get():
                 self.vars["xh"].set(f"{self.data['meta']['xheight']:.1f}")
         else:
-            self.sheet_src = None
+            self.sheet_src = glyph_sheet(L.normalize(self.default), self.pal, 1100) if self.default else None
+            if not self.vars["xh"].get():
+                self.vars["xh"].set("3.3")
         self._recolor()
         self._show_sheet()
 
@@ -646,7 +647,9 @@ class App(tk.Tk):
                                                                                    pady=(4, 0))
 
         ttk.Label(left, text="Текст", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(left, text="Абзац — с новой строки. Ctrl+Enter — написать.",
+        ttk.Label(left, text="Абзац — с новой строки. Ctrl+Enter — написать.\n"
+                             "Дробь: (a+b)/(c-d) — без пробелов у «/». Степень: x^2. Умножить: *",
+                  wraplength=420, justify="left",
                   style="Muted.TLabel").pack(anchor="w", pady=(2, 8))
         self.text = tk.Text(left, wrap="word", font=("Segoe UI", 11), undo=True, height=6,
                             borderwidth=0, padx=10, pady=8)
@@ -679,10 +682,6 @@ class App(tk.Tk):
             return None
 
     def _generate(self, new_seed):
-        if not self.data or not self.data["styles"]:
-            messagebox.showinfo(APP, "Сначала загрузите почерк в разделе «Мой почерк».")
-            self.show("hand")
-            return
         if new_seed or self.seed is None:
             self.seed = random.randrange(10 ** 6)
         side = {"Справа": "right", "Слева": "left", "Чередовать": "alternate"}[self.vars["side"].get()]
@@ -698,16 +697,19 @@ class App(tk.Tk):
                 mix=float(self.vars["mix"].get()),
                 rotate=int(self.vars["rotate"].get().rstrip("°") or 0),
                 side=side, seed=self.seed)
-            self.pages, _, missing = WR.generate(self.text.get("1.0", "end-1c"), self.data, self.cfg)
+            self.pages, _, missing = WR.generate(self.text.get("1.0", "end-1c"), self.data, self.cfg,
+                                                 default=self.default)
         except Exception as e:
             messagebox.showerror(APP, f"Не получилось: {e}")
             return
         self.page_i = min(self.page_i, len(self.pages) - 1)
         notes = [f"вариант №{self.seed}"]
-        have = self.data["styles"]
-        if self.cfg.style in ("print", "mixed") and "print" not in have:
+        have = self.data["styles"] if self.data else {}
+        if not have:
+            notes.append("встроенный почерк")
+        elif self.cfg.style in ("print", "mixed") and "print" not in have:
             notes.append("печатных букв нет — использован курсив")
-        if self.cfg.style in ("cursive", "mixed") and "cursive" not in have:
+        elif self.cfg.style in ("cursive", "mixed") and "cursive" not in have:
             notes.append("курсива нет — использованы печатные")
         if missing:
             notes.append(f"пропущены: {' '.join(missing)}")

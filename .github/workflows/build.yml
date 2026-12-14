@@ -41,7 +41,7 @@ jobs:
       - name: Build exe
         run: >
           pyinstaller --noconfirm --clean --onefile --windowed --name Pocherk --icon pocherk.ico
-          --add-data "pocherk.ico;." --add-data "blank_cursive.pdf;." --add-data "blank_print.pdf;."
+          --add-data "pocherk.ico;." --add-data "blank_cursive.pdf;." --add-data "blank_print.pdf;." --add-data "default_glyphs.json;."
           --collect-data pyphen --collect-data sv_ttk --hidden-import PIL._tkinter_finder app.py
 
       - uses: actions/upload-artifact@v4

@@ -26,6 +26,7 @@ try:
 except Exception:  # без переносов тоже работает
     HYPH = None
 
+SUPERSCRIPT = {"⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9"}
 FALLBACK = {"—": "-", "–": "-", "−": "-", "„": "«", "“": "»", "”": "»", "'": ",",
             "ё": "е", "Ё": "Е", "I": "1", "V": "У"}
 # латиница -> похожие кириллические
@@ -161,12 +162,48 @@ def normalize_glyphs(styles, mess=1.0):
                         k = 1.0
                     for s in v["strokes"]:
                         s *= k
+        # скобки — на всю высоту строки, знаки действий — по центру строчных букв
+        if med:
+            for ch, vs in G.items():
+                for v in vs:
+                    pts = np.vstack(v["strokes"])
+                    y0, y1 = pts[:, 1].min(), pts[:, 1].max()
+                    if ch in "()[]{}" and y1 - y0 > 0.1:
+                        k = 1.55 * med / (y1 - y0)
+                        for s in v["strokes"]:
+                            s[:, 1] = (s[:, 1] - y0) * k - 0.35 * med
+                            s[:, 0] *= min(1.0, max(0.6, k))
+                    elif ch in "=+-−×÷·<>≤≥±≈≠":
+                        dy = 0.45 * med - (y0 + y1) / 2
+                        for s in v["strokes"]:
+                            s[:, 1] += dy
         # сглаживание
         for ch, vs in G.items():
             for v in vs:
                 v["strokes"] = [(_chaikin(resample(s, 0.3)) if len(s) > 2 else s).tolist() for s in v["strokes"]]
         out[st_name] = G
     return out
+
+
+def merge_with_default(data, default):
+    """Добавляет в почерк пользователя символы, которых в нём нет, из встроенного почерка
+    (масштабируя к высоте букв пользователя). Без своего почерка — просто встроенный."""
+    if not data or not L.normalize(data)["styles"]:
+        return default
+    data = L.normalize(json.loads(json.dumps(data)))
+    if not default:
+        return data
+    d = L.normalize(default)
+    k = data["meta"]["xheight"] / d["meta"]["xheight"]
+    for style, g in data["styles"].items():
+        src = d["styles"].get(style) or {}
+        for ch, vs in src.items():
+            alias = FALLBACK.get(ch)
+            if alias and alias in g:
+                continue  # латинскую «a», «x», «y»… берём из своей кириллицы — так почерк однороднее
+            if ch not in g:
+                g[ch] = [{"strokes": [[[x * k, y * k] for x, y in st] for st in v["strokes"]]} for v in vs]
+    return data
 
 
 class Hand:
@@ -256,9 +293,12 @@ class Hand:
 
     def instance(self, ch, slant_deg, fatigue):
         """Один экземпляр буквы: штрихи в локальных мм (x от 0, y вверх от базовой линии)."""
-        st_name, key, extra = self.lookup(ch)
+        sup = ch in SUPERSCRIPT
+        st_name, key, extra = self.lookup(SUPERSCRIPT.get(ch, ch))
         if key is None:
             return None
+        if sup:
+            extra *= 0.6
         g = self.pick(st_name, key)
         r, m = self.rng, self.mess
         s = self.scale * extra * (1 + r.gauss(0, 0.025 * m) + 0.04 * fatigue)
@@ -294,6 +334,8 @@ class Hand:
             out.append(p)
         allp = np.vstack(out)
         out = [p - [allp[:, 0].min(), 0] for p in out]
+        if sup:  # степень: маленькая цифра сверху
+            out = [p + [0, 1.0 * self.xh] for p in out]
         inst = self._order(out, ch)
         inst["style"] = st_name
         return inst
@@ -528,11 +570,104 @@ class Writer:
         return strokes, right, (prev["band_hi"] if prev else 0.0)
 
 
+    def phrase(self, text, x_world, fatigue):
+        """Несколько слов подряд (для числителя/знаменателя)."""
+        xh = self.h.xh
+        out, x = [], 0.0
+        for n, w in enumerate(text.split()):
+            if n:
+                x += xh * max(0.5, 0.8 + self.rng.gauss(0, 0.12 * self.h.mess))
+            st, wd, wb = self.word(w, x_world + x, fatigue)
+            out += [p + [x, 0] for p in st]
+            x += wb
+        return out, x
+
+    def fraction(self, num, den, x_world, fatigue, pitch):
+        """Дробь: числитель на линейке сверху, знаменатель на следующей, черта между ними.
+        Координаты — от «средней» линии строки с дробями (на ней пишутся =, ·, буквы пунктов)."""
+        xh, r, m = self.h.xh, self.rng, self.h.mess
+        sn, wn = self.phrase(num, x_world, fatigue)
+        sd, wd = self.phrase(den, x_world, fatigue)
+        pad = 0.25 * xh
+        W = max(wn, wd) + 2 * pad
+        bar = 0.35 * xh
+        y_num = (pitch - xh) / 2 + 0.35 * xh
+        y_den = y_num - pitch
+        out = [p + [pad + (W - 2 * pad - wn) / 2, y_num] for p in sn]
+        out += [p + [pad + (W - 2 * pad - wd) / 2, y_den] for p in sd]
+        xs = np.linspace(r.uniform(0, 0.15) * xh, W - r.uniform(0, 0.15) * xh, 12)
+        ph = r.uniform(0, 6.3)
+        ys = bar + r.gauss(0, 0.03 * m) * xh + 0.02 * m * xh * np.sin(xs / (0.9 * xh) + ph) \
+            + (xs - xs[0]) * r.gauss(0, 0.008 * m)
+        out.append(np.column_stack([xs, ys]))
+        return out, W
+
+
 # ------------------------------------------------------------------ раскладка
+
+MATH_OPS = set("+-=·×÷:<>≤≥≈≠±*−")
+
+
+def _strip_parens(t):
+    t = t.strip()
+    if len(t) >= 2 and t[0] == "(" and t[-1] == ")":
+        depth = 0
+        for i, c in enumerate(t):
+            depth += c == "("
+            depth -= c == ")"
+            if depth == 0 and i < len(t) - 1:
+                return t
+        return t[1:-1].strip()
+    return t
+
+
+def parse_fractions(line):
+    """Строка -> список слов и дробей ("frac", числитель, знаменатель).
+    Дробь — это «/» без пробелов вокруг; числитель и знаменатель — ближайшие слагаемые
+    или выражения в скобках (внешние скобки снимаются, как при записи дробной чертой)."""
+    items = []
+    i, start, n = 0, 0, len(line)
+    while i < n:
+        if line[i] == "/" and 0 < i < n - 1 and line[i - 1] != " " and line[i + 1] != " ":
+            j, depth = i - 1, 0
+            while j >= start:
+                c = line[j]
+                if c == ")":
+                    depth += 1
+                elif c == "(":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif depth == 0 and (c == " " or c in MATH_OPS or c in ",;"):
+                    break
+                j -= 1
+            a = j + 1
+            k, depth = i + 1, 0
+            while k < n:
+                c = line[k]
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif depth == 0 and (c == " " or c in MATH_OPS or c in ",;"):
+                    break
+                k += 1
+            num, den = line[a:i], line[i + 1:k]
+            if num.strip() and den.strip():
+                items += line[start:a].split()
+                items.append(("frac", _strip_parens(num), _strip_parens(den)))
+                start = i = k
+                continue
+        i += 1
+    items += line[start:].split()
+    return items
+
 
 def tokens(text):
     paras = re.split(r"\n\s*\n|\n", text.strip())
-    return [p.split() for p in paras if p.strip()]
+    return [parse_fractions(p) for p in paras if p.strip()]
 
 
 def hyphen_splits(word):
@@ -566,18 +701,19 @@ def layout(paras, writer, cfg):
     noise_base = Noise(rng)
     lstate = {}
 
-    def new_line(indent=0.0):
+    def new_line(indent=0.0, tall=False):
         nonlocal line, cur, page_no, left, right
         if lstate:
-            line += 1
-        if line >= lines_per_page:
+            line += 2 if lstate.get("tall") else 1
+        if line >= lines_per_page or (tall and line + 1 >= lines_per_page):
             pages.append(cur)
             cur = []
             line = 0
             page_no += 1
             left, right = bounds(page_no)
         lstate.update(
-            y=cfg.first_baseline + line * cfg.pitch,
+            tall=tall,
+            y=cfg.first_baseline + line * cfg.pitch + ((cfg.pitch / 2 - 0.15 * xh) if tall else 0.0),
             x=left + abs(rng.gauss(0, 0.5)) + indent,
             slope=rng.gauss(0, 0.004) * writer.h.mess,
             x0=left,
@@ -597,13 +733,23 @@ def layout(paras, writer, cfg):
         cur.extend(out)
 
     for pi, words in enumerate(paras):
-        new_line(indent=cfg.indent + rng.uniform(-1, 1) if cfg.indent > 0 else 0.0)
+        tall = any(isinstance(w, tuple) for w in words)
+        new_line(indent=cfg.indent + rng.uniform(-1, 1) if cfg.indent > 0 and not tall else 0.0, tall=tall)
         queue = list(words)
         first = True
         while queue:
             w = queue.pop(0)
             fat = (line / max(1, total_lines - 1)) * cfg.fatigue
             gap = 0.0 if first else xh * max(0.6, min(1.9, 1.2 + rng.gauss(0, 0.25 * writer.h.mess)))
+            if isinstance(w, tuple):
+                st, wd = writer.fraction(w[1], w[2], lstate["x"] + gap, fat, cfg.pitch)
+                if lstate["x"] + gap + wd > lstate["limit"] and not first:
+                    new_line(tall=True)
+                    gap = 0.0
+                place(st, lstate["x"] + gap)
+                lstate["x"] += gap + wd
+                first = False
+                continue
             st, wd, wb = writer.word(w, lstate["x"] + gap, fat)
             if lstate["x"] + gap + wd <= lstate["limit"]:
                 place(st, lstate["x"] + gap)
@@ -624,7 +770,7 @@ def layout(paras, writer, cfg):
                 lstate["x"] += gap + wb
                 first = False
                 continue
-            new_line()
+            new_line(tall=tall)
             first = True
             if not done:
                 queue.insert(0, w)
@@ -727,14 +873,35 @@ def make_cfg(**kw):
     return cfg
 
 
-def generate(text, data, cfg):
+SUP_DIGITS = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def prepare_text(text):
+    """Удобный ввод: x^2 -> x², a*b -> a·b, … -> ..."""
+    text = text.replace("…", "...").replace("\u00a0", " ")
+    text = re.sub(r"\^\(?(\d+)\)?", lambda m: m.group(1).translate(SUP_DIGITS), text)
+    text = re.sub(r"(?<=\S)\s*\*\s*(?=\S)", " · ", text)
+    return text
+
+
+def load_default():
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(base, "default_glyphs.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def generate(text, data, cfg, default=None):
     """Возвращает (страницы, seed, отсутствующие символы)."""
+    data = merge_with_default(data, default if default is not None else load_default())
     seed = cfg.seed if cfg.seed is not None else random.randrange(10 ** 6)
     rng = random.Random(seed)
     xh = cfg.xh or data["meta"]["xheight"]
     hand = Hand(data, xh, rng, cfg.mess, cfg.style, cfg.mix)
     writer = Writer(hand, rng, cfg.connect)
-    text = text.replace("…", "...").replace("\u00a0", " ")
+    text = prepare_text(text)
     pages = layout(tokens(text), writer, cfg) if text.strip() else [[]]
     return pages, seed, sorted(hand.missing)
 
@@ -768,8 +935,12 @@ def main():
     text_path, glyphs_path, out = a.pop("text"), a.pop("glyphs"), a.pop("out")
     cfg = make_cfg(**a)
     text = sys.stdin.read() if text_path == "-" else open(text_path, encoding="utf-8").read()
-    with open(glyphs_path, encoding="utf-8") as f:
-        data = json.load(f)
+    data = None
+    if os.path.exists(glyphs_path):
+        with open(glyphs_path, encoding="utf-8") as f:
+            data = json.load(f)
+    else:
+        print("Своего почерка нет — пишу встроенным.")
     pages, seed, missing = generate(text, data, cfg)
     os.makedirs(out, exist_ok=True)
     for i, st in enumerate(pages):
