@@ -181,6 +181,7 @@ class App(tk.Tk):
         self.bind("<<ThemeChanged>>", self._style_cfg, add="+")
         self._apply_theme(initial=True)
 
+        self._fix_hotkeys()
         self._build_header()
         self.upd_bar = tk.Frame(self)
         self.upd_lbl = tk.Label(self.upd_bar, text="", anchor="w")
@@ -337,6 +338,75 @@ class App(tk.Tk):
         return fr
 
     # ---------- настройки
+    # ---------- горячие клавиши в любой раскладке + меню по правой кнопке
+    _KEYCODES = ({65: "a", 67: "c", 86: "v", 88: "x", 90: "z", 89: "y"} if sys.platform == "win32"
+                 else {38: "a", 54: "c", 55: "v", 53: "x", 52: "z", 29: "y"})
+    _EDIT_CLASSES = ("Text", "Entry", "TEntry", "TSpinbox", "TCombobox")
+
+    def _fix_hotkeys(self):
+        for cls in self._EDIT_CLASSES:
+            self.bind_class(cls, "<Control-KeyPress>", self._ctrl_key, add="+")
+            for k in ("a", "A"):
+                self.bind_class(cls, f"<Control-Key-{k}>", lambda e: self._edit(e.widget, "a"))
+            self.bind_class(cls, "<Button-3>", self._edit_menu, add="+")
+
+    def _ctrl_key(self, e):
+        ks = e.keysym
+        if len(ks) == 1 and "a" <= ks <= "z":
+            return None  # латиница — стандартные привязки Tk уже сработали
+        act = self._KEYCODES.get(e.keycode)
+        if act:
+            return self._edit(e.widget, act)
+        return None
+
+    def _edit(self, w, act):
+        try:
+            if act == "a":
+                if isinstance(w, tk.Text):
+                    w.tag_add("sel", "1.0", "end-1c")
+                    w.mark_set("insert", "end-1c")
+                else:
+                    w.selection_range(0, "end")
+                    w.icursor("end")
+            elif act == "v":
+                txt = w.clipboard_get()
+                if isinstance(w, tk.Text):
+                    auto = w.cget("autoseparators")
+                    w.configure(autoseparators=False)
+                    w.edit_separator()
+                    if w.tag_ranges("sel"):
+                        w.delete("sel.first", "sel.last")
+                    w.insert("insert", txt)
+                    w.edit_separator()
+                    w.configure(autoseparators=auto)
+                    w.see("insert")
+                else:
+                    if w.selection_present():
+                        w.delete("sel.first", "sel.last")
+                    w.insert("insert", txt)
+            else:
+                w.event_generate({"c": "<<Copy>>", "x": "<<Cut>>",
+                                  "z": "<<Undo>>", "y": "<<Redo>>"}[act])
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _edit_menu(self, e):
+        w = e.widget
+        try:
+            w.focus_set()
+        except tk.TclError:
+            pass
+        m = tk.Menu(self, tearoff=0)
+        for label, act in (("Вырезать", "x"), ("Копировать", "c"), ("Вставить", "v"), (None, None),
+                           ("Выделить всё", "a")):
+            if label is None:
+                m.add_separator()
+            else:
+                m.add_command(label=label, command=lambda a=act: self._edit(w, a))
+        m.tk_popup(e.x_root, e.y_root)
+        return "break"
+
     def _load_settings(self):
         try:
             with open(SETTINGS, encoding="utf-8") as f:
