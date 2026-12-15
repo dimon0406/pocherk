@@ -688,29 +688,41 @@ def layout(paras, writer, cfg):
     lines_per_page = int((cfg.page_h - cfg.first_baseline - cfg.bottom) // cfg.pitch) + 1
     page_no = 0
 
-    def bounds(pn):
+    ncols = max(1, int(getattr(cfg, "columns", 1) or 1))
+    col_gap = 6.0
+
+    def bounds(pn, col=0):
         right_page = cfg.side == "right" or (cfg.side == "alternate" and pn % 2 == 0)
         if right_page:
-            return cfg.inner, cfg.page_w - cfg.outer
-        return cfg.outer, cfg.page_w - cfg.inner
+            a, b = cfg.inner, cfg.page_w - cfg.outer
+        else:
+            a, b = cfg.outer, cfg.page_w - cfg.inner
+        w = (b - a - col_gap * (ncols - 1)) / ncols
+        a += col * (w + col_gap)
+        return a, a + w
 
     cur = []
     line = 0
+    col = 0
     left, right = bounds(page_no)
     total_lines = lines_per_page
     noise_base = Noise(rng)
     lstate = {}
 
     def new_line(indent=0.0, tall=False):
-        nonlocal line, cur, page_no, left, right
+        nonlocal line, cur, page_no, left, right, col
         if lstate:
             line += 2 if lstate.get("tall") else 1
         if line >= lines_per_page or (tall and line + 1 >= lines_per_page):
-            pages.append(cur)
-            cur = []
             line = 0
-            page_no += 1
-            left, right = bounds(page_no)
+            if col + 1 < ncols:
+                col += 1
+            else:
+                pages.append(cur)
+                cur = []
+                col = 0
+                page_no += 1
+            left, right = bounds(page_no, col)
         lstate.update(
             tall=tall,
             y=cfg.first_baseline + line * cfg.pitch + ((cfg.pitch / 2 - 0.15 * xh) if tall else 0.0),
@@ -734,7 +746,10 @@ def layout(paras, writer, cfg):
 
     for pi, words in enumerate(paras):
         tall = any(isinstance(w, tuple) for w in words)
-        new_line(indent=cfg.indent + rng.uniform(-1, 1) if cfg.indent > 0 and not tall else 0.0, tall=tall)
+        label = (len(words) == 1 and isinstance(words[0], str)
+                 and re.fullmatch(r"[\w№]{1,3}[).]", words[0]) is not None)  # «а)», «2.» — без абзаца
+        new_line(indent=cfg.indent + rng.uniform(-1, 1) if cfg.indent > 0 and not tall and not label else 0.0,
+                 tall=tall)
         queue = list(words)
         first = True
         while queue:
@@ -856,7 +871,7 @@ def write_preview(strokes, cfg, path, pn):
 
 DEFAULTS = dict(ruling="kletka", page="170x205", pitch=None, xh=None, side="right", outer=22.0,
                 inner=6.0, first=None, bottom=7.0, indent=8.0, connect=0.9, mess=1.0, fatigue=1.0, seed=None,
-                style="cursive", mix=0.5, rotate=0)
+                style="cursive", mix=0.5, rotate=0, columns=1)
 
 
 def make_cfg(**kw):
@@ -929,6 +944,7 @@ def main():
     ap.add_argument("--mess", type=float, default=1.0, help="сила разброса (1 — норм, 1.5 — небрежно)")
     ap.add_argument("--fatigue", type=float, default=1.0, help="«усталость» к концу страницы")
     ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--columns", type=int, choices=[1, 2, 3], default=1, help="число столбцов на странице")
     ap.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0,
                     help="повернуть SVG по часовой (если тетрадь лежит на коврике боком)")
     a = vars(ap.parse_args())

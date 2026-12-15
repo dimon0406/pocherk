@@ -608,8 +608,8 @@ class App(tk.Tk):
         put(2, 3, ttk.Entry(opts, textvariable=var("page", "170x205"), width=8))
         lab(3, 0, "Поворот SVG")
         put(3, 1, combo("rotate", "0°", ["0°", "90°", "180°", "270°"]))
-        ttk.Label(opts, text="если тетрадь боком", style="Muted.TLabel").grid(row=3, column=2, columnspan=2,
-                                                                                   sticky="w", padx=(12, 0))
+        lab(3, 2, "Столбцы")
+        put(3, 3, combo("columns", "1", ["1", "2", "3"]))
 
         ttk.Label(opts, text="Размеры, мм", style="Strong.TLabel").grid(row=4, column=0, columnspan=4,
                                                                        sticky="w", pady=(10, 6))
@@ -696,6 +696,7 @@ class App(tk.Tk):
                 style={"Курсив": "cursive", "Печатные": "print", "Вперемешку": "mixed"}[self.vars["style"].get()],
                 mix=float(self.vars["mix"].get()),
                 rotate=int(self.vars["rotate"].get().rstrip("°") or 0),
+                columns=int(self.vars["columns"].get() or 1),
                 side=side, seed=self.seed)
             self.pages, _, missing = WR.generate(self.text.get("1.0", "end-1c"), self.data, self.cfg,
                                                  default=self.default)
