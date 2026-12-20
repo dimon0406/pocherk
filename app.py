@@ -160,9 +160,17 @@ class App(tk.Tk):
             self.iconbitmap(resource("pocherk.ico"))
         except Exception:
             pass
+        # масштаб интерфейса под экран (125%, 150%, 200%…): шрифты темы заданы в пикселях
+        try:
+            k = float(os.environ.get("POCHERK_SCALE") or self.winfo_fpixels("1i") / 96.0)
+        except Exception:
+            k = 1.0
+        self.k = min(3.0, max(1.0, k))
+        self._font_base = {}
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"{min(1320, sw - 40)}x{min(880, sh - 80)}+10+10")
-        self.minsize(min(1040, sw - 40), min(660, sh - 80))
+        S = self.S
+        self.geometry(f"{min(S(1320), sw - 40)}x{min(S(880), sh - 80)}+10+10")
+        self.minsize(min(S(1040), sw - 40), min(S(660), sh - 80))
 
         self.data = None
         self.pages = []
@@ -217,19 +225,35 @@ class App(tk.Tk):
     def pal(self):
         return PALETTES["dark" if self._dark() else "light"]
 
+    def S(self, v):
+        return int(round(v * self.k))
+
+    def _scale_fonts(self):
+        from tkinter import font as tkfont
+        for name in tkfont.names(self):
+            if not name.startswith("SunValley"):
+                continue
+            f = tkfont.nametofont(name, root=self)
+            if name not in self._font_base:
+                self._font_base[name] = int(f.cget("size"))
+            base = self._font_base[name]
+            if base < 0:  # размер в пикселях — сам не масштабируется
+                f.configure(size=-max(1, int(round(-base * self.k))))
+
     def _apply_theme(self, initial=False):
         mode = "dark" if self._dark() else "light"
         if sv_ttk:
             sv_ttk.set_theme(mode)
         else:
             ttk.Style(self).theme_use("vista" if sys.platform.startswith("win") else "clam")
+        self._scale_fonts()
         self._style_cfg()
         self.after_idle(self._style_cfg)
         if not initial:
             self._recolor()
             self._titlebar()
             if self.data:
-                self.sheet_src = glyph_sheet(self.data, self.pal, 1100)
+                self.sheet_src = glyph_sheet(self.data, self.pal, self.S(1100))
                 self._show_sheet()
             self._show_page()
 
@@ -245,7 +269,7 @@ class App(tk.Tk):
         st.configure("Num.TLabel", font=("Segoe UI", 13, "bold"), foreground=p["accent"])
         st.configure("Ok.TLabel", foreground=p["ok"])
         st.configure("Warn.TLabel", foreground=p["warn"])
-        st.configure("Toggle.TButton", padding=(16, 6))
+        st.configure("Toggle.TButton", padding=(self.S(16), self.S(6)))
 
     def _titlebar(self):
         if not sys.platform.startswith("win"):
@@ -464,7 +488,7 @@ class App(tk.Tk):
             r = ttk.Frame(how)
             r.pack(fill="x", pady=3)
             ttk.Label(r, text=n, style="Num.TLabel", width=2).pack(side="left")
-            ttk.Label(r, text=t, wraplength=980, justify="left").pack(side="left", anchor="w")
+            ttk.Label(r, text=t, wraplength=self.S(980), justify="left").pack(side="left", anchor="w")
 
         bottom = ttk.Frame(f)
         bottom.pack(side="bottom", fill="x")
@@ -482,7 +506,7 @@ class App(tk.Tk):
 
     # ---------- страница 2: почерк
     def _build_hand(self, f):
-        left = ttk.Frame(f, width=400)
+        left = ttk.Frame(f, width=self.S(400))
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
         right = self.card(f, padding=0)
@@ -502,7 +526,7 @@ class App(tk.Tk):
             r = ttk.Frame(st)
             r.pack(fill="x", pady=2)
             ttk.Label(r, text=name, width=10).pack(side="left")
-            self.st_lbl[style] = ttk.Label(r, text="—", style="Muted.TLabel", wraplength=250, justify="left")
+            self.st_lbl[style] = ttk.Label(r, text="—", style="Muted.TLabel", wraplength=self.S(250), justify="left")
             self.st_lbl[style].pack(side="left", fill="x")
 
         tools = ttk.Frame(left)
@@ -577,11 +601,11 @@ class App(tk.Tk):
                 t += f"\nнет: {' '.join(miss[:20])}"
             self.st_lbl[style].configure(text=t, style="Warn.TLabel" if miss else "Ok.TLabel")
         if styles:
-            self.sheet_src = glyph_sheet(self.data, self.pal, 1100)
+            self.sheet_src = glyph_sheet(self.data, self.pal, self.S(1100))
             if not self.vars["xh"].get():
                 self.vars["xh"].set(f"{self.data['meta']['xheight']:.1f}")
         else:
-            self.sheet_src = glyph_sheet(L.normalize(self.default), self.pal, 1100) if self.default else None
+            self.sheet_src = glyph_sheet(L.normalize(self.default), self.pal, self.S(1100)) if self.default else None
             if not self.vars["xh"].get():
                 self.vars["xh"].set("3.3")
         self._recolor()
@@ -624,7 +648,7 @@ class App(tk.Tk):
     # ---------- страница 3: текст
     def _build_text(self, f):
         s = self.settings
-        left = ttk.Frame(f, width=430)
+        left = ttk.Frame(f, width=self.S(430))
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
         right = ttk.Frame(f)
@@ -724,7 +748,7 @@ class App(tk.Tk):
                              "Дробь: (a+b)/(c-d) — без пробелов у «/». Степень: x^2. Умножить: *\n"
                              "Подчеркнуть: {_подлеж.} {=сказ.} {~опред.} {-доп.} {.обст.}  "
                              "Подпись сверху: {~слово|прил.}",
-                  wraplength=420, justify="left",
+                  wraplength=self.S(420), justify="left",
                   style="Muted.TLabel").pack(anchor="w", pady=(2, 8))
         self.text = tk.Text(left, wrap="word", font=("Segoe UI", 11), undo=True, height=6,
                             borderwidth=0, padx=10, pady=8)
