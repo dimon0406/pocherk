@@ -427,10 +427,12 @@ def band_extent(strokes, xh):
 
 
 class Writer:
-    def __init__(self, hand, rng, connect=0.6):
+    def __init__(self, hand, rng, connect=0.6, tight=0.0, width=1.0):
         self.h = hand
         self.rng = rng
         self.connect = connect
+        self.tight = tight    # 0..1 — буквы ближе друг к другу, соединения короче
+        self.width = width    # ширина букв (1 — как на бланке)
         self.n_slant = Noise(rng)
         self.n_conn = Noise(rng)
         self.page_slant = rng.gauss(0, 0.8)
@@ -541,11 +543,14 @@ class Writer:
             if inst is None:
                 continue
             st = [np.asarray(p, float) for p in inst["strokes"]]
+            if self.width != 1.0:
+                x0_ = min(p[:, 0].min() for p in st)
+                st = [np.column_stack([x0_ + (p[:, 0] - x0_) * self.width, p[:, 1]]) for p in st]
             lo, hi = band_extent(st, xh)
             is_c = inst["style"] == "cursive" and ch in LETTERS
             both = prev is not None and is_c and prev["cursive"] and prev["exit"] is not None
-            base = 0.24 if both else 0.3
-            gap = max(0.08, xh * (base + r.gauss(0, 0.05 * h.mess)))
+            base = (0.24 - 0.30 * self.tight) if both else (0.3 - 0.15 * self.tight)
+            gap = max(-0.1 * xh if both else 0.05, xh * (base + r.gauss(0, 0.05 * h.mess)))
             if ch in ".,:;!?»)":
                 gap *= 0.5
             off_nat = 0.0 if prev is None else prev["band_hi"] + gap - lo
@@ -555,7 +560,7 @@ class Writer:
                 ex = prev["exit"]
                 info = self._analyze(st)
                 cands = self._entry_candidates(st, info)
-                target = xh * r.uniform(0.4, 0.65)
+                target = xh * r.uniform(0.4, 0.65) * (1.0 - 0.55 * self.tight)
                 best = None
                 for pt, i, kind in cands:
                     if kind[0] == "loop" and ch not in OVAL_ENTRY:
@@ -892,7 +897,7 @@ def layout(paras, writer, cfg):
         while queue:
             w = queue.pop(0)
             fat = (line / max(1, total_lines - 1)) * cfg.fatigue
-            gap = 0.0 if first else xh * max(0.6, min(1.9, 1.2 + rng.gauss(0, 0.25 * writer.h.mess)))
+            gap = 0.0 if first else xh * (1.0 - 0.3 * writer.tight) * max(0.6, min(1.9, 1.2 + rng.gauss(0, 0.25 * writer.h.mess)))
             if isinstance(w, tuple) and w[0] == "w":
                 st, wd, wb = writer.word(w[1], lstate["x"] + gap, fat) if w[1] else ([], 0.0, 0.0)
                 if w[1] and lstate["x"] + gap + wd > lstate["limit"] and not first:
@@ -1025,7 +1030,7 @@ def write_preview(strokes, cfg, path, pn):
 
 DEFAULTS = dict(ruling="kletka", page="170x205", pitch=None, xh=None, side="right", outer=22.0,
                 inner=6.0, first=None, bottom=7.0, indent=8.0, connect=0.9, mess=1.0, fatigue=1.0, seed=None,
-                style="cursive", mix=0.5, rotate=0, columns=1, beauty=0.0)
+                style="cursive", mix=0.5, rotate=0, columns=1, beauty=0.0, tight=0.0, width=1.0)
 
 
 def make_cfg(**kw):
@@ -1070,7 +1075,8 @@ def generate(text, data, cfg, default=None):
     xh = cfg.xh or data["meta"]["xheight"]
     beauty = float(getattr(cfg, "beauty", 0.0) or 0.0)
     hand = Hand(data, xh, rng, cfg.mess * (1.0 - 0.4 * beauty), cfg.style, cfg.mix, beauty)
-    writer = Writer(hand, rng, cfg.connect)
+    writer = Writer(hand, rng, cfg.connect, float(getattr(cfg, "tight", 0.0) or 0.0),
+                    float(getattr(cfg, "width", 1.0) or 1.0))
     text = prepare_text(text)
     pages = layout(tokens(text), writer, cfg) if text.strip() else [[]]
     return pages, seed, sorted(hand.missing)
@@ -1100,6 +1106,8 @@ def main():
     ap.add_argument("--fatigue", type=float, default=1.0, help="«усталость» к концу страницы")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--beauty", type=float, default=0.0, help="0..1 — сделать почерк аккуратнее и красивее")
+    ap.add_argument("--tight", type=float, default=0.0, help="0..1 — плотнее, буквы ближе")
+    ap.add_argument("--width", type=float, default=1.0, help="ширина букв (0.7..1.2)")
     ap.add_argument("--columns", type=int, choices=[1, 2, 3], default=1, help="число столбцов на странице")
     ap.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0,
                     help="повернуть SVG по часовой (если тетрадь лежит на коврике боком)")
