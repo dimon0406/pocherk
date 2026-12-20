@@ -712,7 +712,8 @@ class App(tk.Tk):
         scale(9, "connect", 0.9, 0.0, 1.0, "Слитность", "раздельно", "слитно")
         scale(10, "mix", 0.5, 0.0, 1.0, "Печатных*", "меньше", "больше")
         scale(11, "mess", 1.0, 0.4, 2.0, "Небрежность", "аккуратно", "небрежно")
-        ttk.Label(opts, text="* для стиля «Вперемешку»", style="Muted.TLabel").grid(row=12, column=0,
+        scale(12, "beauty", 0.7, 0.0, 1.0, "Красота", "как есть", "красивее")
+        ttk.Label(opts, text="* для стиля «Вперемешку»", style="Muted.TLabel").grid(row=13, column=0,
                                                                                    columnspan=4, sticky="w",
                                                                                    pady=(4, 0))
 
@@ -765,6 +766,7 @@ class App(tk.Tk):
                 outer=self._num("outer") or 0.0, inner=self._num("inner") or 0.0,
                 indent=self._num("indent") or 0.0,
                 connect=float(self.vars["connect"].get()), mess=float(self.vars["mess"].get()),
+                beauty=float(self.vars["beauty"].get()),
                 style={"Курсив": "cursive", "Печатные": "print", "Вперемешку": "mixed"}[self.vars["style"].get()],
                 mix=float(self.vars["mix"].get()),
                 rotate=int(self.vars["rotate"].get().rstrip("°") or 0),

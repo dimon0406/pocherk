@@ -122,7 +122,39 @@ def _chaikin(p, n=2):
     return p
 
 
-def normalize_glyphs(styles, mess=1.0):
+def _smooth_keep_corners(p, amount, passes=2):
+    """Убирает мелкую дрожь линии, но не трогает острые углы (без них буквы теряют форму)."""
+    if amount <= 0 or len(p) < 5:
+        return p
+    q = p.copy()
+    for _ in range(passes):
+        a, b, c = q[:-2], q[1:-1], q[2:]
+        v1, v2 = b - a, c - b
+        n1 = np.linalg.norm(v1, axis=1) + 1e-9
+        n2 = np.linalg.norm(v2, axis=1) + 1e-9
+        cos = (v1 * v2).sum(1) / (n1 * n2)
+        w = amount * np.clip((cos - 0.5) / 0.5, 0, 1)[:, None]  # угол больше 60° — не сглаживаем
+        q[1:-1] = b + w * ((a + c) / 2 - b)
+    return q
+
+
+def glyph_slant(strokes):
+    """Наклон буквы в градусах (вправо — плюс) по почти вертикальным участкам."""
+    num = den = 0.0
+    for s in strokes:
+        d = np.diff(np.asarray(s, float), axis=0)
+        for dx, dy in d:
+            if dy < 0:
+                dx, dy = -dx, -dy
+            L = math.hypot(dx, dy)
+            if L < 1e-6 or dy < 0.7 * L:  # не круче ~45° от вертикали
+                continue
+            num += L * math.degrees(math.atan2(dx, dy))
+            den += L
+    return num / den if den > 0.05 else None
+
+
+def normalize_glyphs(styles, mess=1.0, beauty=0.0):
     """Выравнивает буквы с бланка: низ — на базовую линию, высоту строчных — ближе к средней,
     сглаживает зазубрины скана. Возвращает новый словарь."""
     out = {}
@@ -157,7 +189,9 @@ def normalize_glyphs(styles, mess=1.0):
                 for v in vs:
                     if ch in X_LETTERS:
                         hh = max(s[:, 1].max() for s in v["strokes"])
-                        k = (med / hh) ** (0.6 + 0.4 * max(0.0, 1.0 - mess)) if hh > 0.3 else 1.0
+                        e = 0.6 + 0.4 * max(0.0, 1.0 - mess)
+                        e = e + (1.0 - e) * beauty
+                        k = (med / hh) ** e if hh > 0.3 else 1.0
                     else:
                         k = 1.0
                     for s in v["strokes"]:
@@ -177,10 +211,23 @@ def normalize_glyphs(styles, mess=1.0):
                         dy = 0.45 * med - (y0 + y1) / 2
                         for s in v["strokes"]:
                             s[:, 1] += dy
-        # сглаживание
+        # «красивее»: единый наклон для всех букв
+        if beauty > 0:
+            sl = [(ch, v, glyph_slant(v["strokes"])) for ch, vs in G.items() if ch.isalpha() for v in vs]
+            vals = [a for _, _, a in sl if a is not None]
+            if vals:
+                target = float(np.median(vals))
+                for ch, v, a in sl:
+                    if a is None:
+                        continue
+                    t = math.tan(math.radians((target - a) * beauty))
+                    for st in v["strokes"]:
+                        st[:, 0] += t * st[:, 1]
+        # сглаживание (сильнее при «красивее»: уходит дрожь руки и зубцы скана)
         for ch, vs in G.items():
             for v in vs:
-                v["strokes"] = [(_chaikin(resample(s, 0.3)) if len(s) > 2 else s).tolist() for s in v["strokes"]]
+                v["strokes"] = [(_chaikin(_smooth_keep_corners(resample(s, 0.3), 0.7 * beauty))
+                                 if len(s) > 2 else s).tolist() for s in v["strokes"]]
         out[st_name] = G
     return out
 
@@ -209,10 +256,10 @@ def merge_with_default(data, default):
 class Hand:
     """style: "cursive" — прописью, "print" — печатными, "mixed" — вперемешку (mix — доля печатных)."""
 
-    def __init__(self, data, xh_target, rng, mess=1.0, style="cursive", mix=0.5):
+    def __init__(self, data, xh_target, rng, mess=1.0, style="cursive", mix=0.5, beauty=0.0):
         data = L.normalize(data)
-        self.sets = normalize_glyphs(data["styles"], mess)
-        self.allowed = self._typical_variants(mess)
+        self.sets = normalize_glyphs(data["styles"], mess, beauty)
+        self.allowed = self._typical_variants(mess * (1.0 - 0.6 * beauty))
         self.scale = xh_target / data["meta"]["xheight"]
         self.xh = xh_target
         self.rng = rng
@@ -978,7 +1025,7 @@ def write_preview(strokes, cfg, path, pn):
 
 DEFAULTS = dict(ruling="kletka", page="170x205", pitch=None, xh=None, side="right", outer=22.0,
                 inner=6.0, first=None, bottom=7.0, indent=8.0, connect=0.9, mess=1.0, fatigue=1.0, seed=None,
-                style="cursive", mix=0.5, rotate=0, columns=1)
+                style="cursive", mix=0.5, rotate=0, columns=1, beauty=0.0)
 
 
 def make_cfg(**kw):
@@ -1021,7 +1068,8 @@ def generate(text, data, cfg, default=None):
     seed = cfg.seed if cfg.seed is not None else random.randrange(10 ** 6)
     rng = random.Random(seed)
     xh = cfg.xh or data["meta"]["xheight"]
-    hand = Hand(data, xh, rng, cfg.mess, cfg.style, cfg.mix)
+    beauty = float(getattr(cfg, "beauty", 0.0) or 0.0)
+    hand = Hand(data, xh, rng, cfg.mess * (1.0 - 0.4 * beauty), cfg.style, cfg.mix, beauty)
     writer = Writer(hand, rng, cfg.connect)
     text = prepare_text(text)
     pages = layout(tokens(text), writer, cfg) if text.strip() else [[]]
@@ -1051,6 +1099,7 @@ def main():
     ap.add_argument("--mess", type=float, default=1.0, help="сила разброса (1 — норм, 1.5 — небрежно)")
     ap.add_argument("--fatigue", type=float, default=1.0, help="«усталость» к концу страницы")
     ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--beauty", type=float, default=0.0, help="0..1 — сделать почерк аккуратнее и красивее")
     ap.add_argument("--columns", type=int, choices=[1, 2, 3], default=1, help="число столбцов на странице")
     ap.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0,
                     help="повернуть SVG по часовой (если тетрадь лежит на коврике боком)")
