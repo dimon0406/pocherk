@@ -665,9 +665,39 @@ def parse_fractions(line):
     return items
 
 
+UL_TYPES = {"_": "single", "=": "double", "~": "wave", "-": "dash", ".": "dashdot"}
+_gid = [0]
+
+
+def parse_marks(line):
+    """{~слово|прил.}: первый символ — тип подчёркивания (_ одна черта, = две, ~ волна, - пунктир,
+    . точка-тире), после | — подпись над словом. Без символа типа — только подпись."""
+    items = []
+    pos = 0
+    for m in re.finditer(r"\{([^{}]*)\}", line):
+        items += parse_fractions(line[pos:m.start()])
+        body = m.group(1)
+        label = None
+        if "|" in body:
+            body, label = body.rsplit("|", 1)
+            label = label.strip() or None
+        ut = None
+        if body[:1] in UL_TYPES:
+            ut, body = UL_TYPES[body[0]], body[1:]
+        words = body.split()
+        _gid[0] += 1
+        if not words and label:
+            words = [""]
+        for i, w in enumerate(words):
+            items.append(("w", w, ut, label if i == 0 else None, _gid[0], len(words)))
+        pos = m.end()
+    items += parse_fractions(line[pos:])
+    return items
+
+
 def tokens(text):
     paras = re.split(r"\n\s*\n|\n", text.strip())
-    return [parse_fractions(p) for p in paras if p.strip()]
+    return [parse_marks(p) for p in paras if p.strip()]
 
 
 def hyphen_splits(word):
@@ -723,6 +753,7 @@ def layout(paras, writer, cfg):
                 col = 0
                 page_no += 1
             left, right = bounds(page_no, col)
+        lstate["id"] = lstate.get("id", 0) + 1
         lstate.update(
             tall=tall,
             y=cfg.first_baseline + line * cfg.pitch + ((cfg.pitch / 2 - 0.15 * xh) if tall else 0.0),
@@ -744,8 +775,67 @@ def layout(paras, writer, cfg):
             out.append(np.column_stack([X, Y]))
         cur.extend(out)
 
+    seg = {}  # открытое подчёркивание/подпись: gid, ut, label, x0, x1, line_id
+
+    def underline(ut, x0, x1):
+        L = x1 - x0
+        if L <= 0.3:
+            return []
+        m = writer.h.mess
+        y0 = -0.62 * xh + rng.gauss(0, 0.05 * xh)
+        tilt = rng.gauss(0, 0.012)
+
+        def line_pts(a, b, dy=0.0, wave=False):
+            n = max(4, int((b - a) / 0.5))
+            xs = np.linspace(a, b, n)
+            ys = y0 + dy + tilt * (xs - x0) + 0.04 * xh * m * np.sin(xs / (2.3 * xh) + rng.uniform(0, 6))
+            if wave:
+                ys = ys + 0.16 * xh * np.sin((xs - a) / (0.32 * xh))
+            return np.column_stack([xs - x0, ys])
+
+        if ut == "single":
+            return [line_pts(x0, x1)]
+        if ut == "double":
+            return [line_pts(x0, x1), line_pts(x0 + rng.uniform(-0.2, 0.3), x1 + rng.uniform(-0.3, 0.2), -0.34 * xh)]
+        if ut == "wave":
+            return [line_pts(x0, x1, wave=True)]
+        out, x = [], x0
+        dash, gap = 1.1 * xh, 0.45 * xh
+        while x < x1 - 0.2:
+            b = min(x1, x + dash * rng.uniform(0.85, 1.15))
+            out.append(line_pts(x, b))
+            x = b + gap
+            if ut == "dashdot" and x < x1 - 0.3:
+                yy = y0 + tilt * (x - x0)
+                out.append(np.array([[x - x0, yy], [x - x0 + 0.18, yy + 0.02]]))
+                x += 0.18 + gap
+        return out
+
+    def flush():
+        if not seg:
+            return
+        if seg["line_id"] == lstate.get("id"):
+            st = underline(seg["ut"], seg["x0"], seg["x1"]) if seg["ut"] else []
+            if st:
+                place(st, seg["x0"])
+            if seg["label"]:
+                k = 0.5
+                ls, lw = writer.phrase(seg["label"], seg["x0"], 0.0)
+                cx = (seg["x0"] + seg["x1"]) / 2 - lw * k / 2
+                place([p * k + [0, 1.55 * xh] for p in ls], cx)
+        seg.clear()
+
+    def mark(w, x0, x1):
+        _, _, ut, label, gid, _n = w
+        if seg and seg["gid"] == gid and seg["line_id"] == lstate.get("id"):
+            seg["x1"] = x1
+            return
+        flush()
+        seg.update(gid=gid, ut=ut, label=label, x0=x0, x1=x1, line_id=lstate.get("id"))
+
     for pi, words in enumerate(paras):
-        tall = any(isinstance(w, tuple) for w in words)
+        flush()
+        tall = any(isinstance(w, tuple) and w[0] == "frac" for w in words)
         label = (len(words) == 1 and isinstance(words[0], str)
                  and re.fullmatch(r"[\w№]{1,3}[).]", words[0]) is not None)  # «а)», «2.» — без абзаца
         new_line(indent=cfg.indent + rng.uniform(-1, 1) if cfg.indent > 0 and not tall and not label else 0.0,
@@ -756,7 +846,22 @@ def layout(paras, writer, cfg):
             w = queue.pop(0)
             fat = (line / max(1, total_lines - 1)) * cfg.fatigue
             gap = 0.0 if first else xh * max(0.6, min(1.9, 1.2 + rng.gauss(0, 0.25 * writer.h.mess)))
+            if isinstance(w, tuple) and w[0] == "w":
+                st, wd, wb = writer.word(w[1], lstate["x"] + gap, fat) if w[1] else ([], 0.0, 0.0)
+                if w[1] and lstate["x"] + gap + wd > lstate["limit"] and not first:
+                    flush()
+                    new_line(tall=tall)
+                    gap = 0.0
+                    st, wd, wb = writer.word(w[1], lstate["x"], fat)
+                x0 = lstate["x"] + gap
+                place(st, x0)
+                pad = 0.12 * xh
+                mark(w, x0 - pad, x0 + max(wd, 1.2 * xh) + pad)
+                lstate["x"] += gap + wb
+                first = False
+                continue
             if isinstance(w, tuple):
+                flush()
                 st, wd = writer.fraction(w[1], w[2], lstate["x"] + gap, fat, cfg.pitch)
                 if lstate["x"] + gap + wd > lstate["limit"] and not first:
                     new_line(tall=True)
@@ -765,6 +870,7 @@ def layout(paras, writer, cfg):
                 lstate["x"] += gap + wd
                 first = False
                 continue
+            flush()
             st, wd, wb = writer.word(w, lstate["x"] + gap, fat)
             if lstate["x"] + gap + wd <= lstate["limit"]:
                 place(st, lstate["x"] + gap)
@@ -789,6 +895,7 @@ def layout(paras, writer, cfg):
             first = True
             if not done:
                 queue.insert(0, w)
+    flush()
     pages.append(cur)
     return pages
 

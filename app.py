@@ -718,7 +718,9 @@ class App(tk.Tk):
 
         ttk.Label(left, text="Текст", style="Title.TLabel").pack(anchor="w")
         ttk.Label(left, text="Абзац — с новой строки. Ctrl+Enter — написать.\n"
-                             "Дробь: (a+b)/(c-d) — без пробелов у «/». Степень: x^2. Умножить: *",
+                             "Дробь: (a+b)/(c-d) — без пробелов у «/». Степень: x^2. Умножить: *\n"
+                             "Подчеркнуть: {_подлеж.} {=сказ.} {~опред.} {-доп.} {.обст.}  "
+                             "Подпись сверху: {~слово|прил.}",
                   wraplength=420, justify="left",
                   style="Muted.TLabel").pack(anchor="w", pady=(2, 8))
         self.text = tk.Text(left, wrap="word", font=("Segoe UI", 11), undo=True, height=6,
